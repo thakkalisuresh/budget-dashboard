@@ -114,6 +114,36 @@ function groupUnits(units) {
 }
 
 /**
+ * Give each "3 @ 4.99" line to the item it belongs to.
+ *
+ * Costco prints it above the item, and the AI reader often credits it to the
+ * item before (14 of 132 items on real receipts). So the reader only copies
+ * these lines, and arithmetic decides: 3 × 4.99 is the item that cost 14.97.
+ *
+ * @returns quantities: product index → quantity; doubtful: indexes whose
+ *          quantity can't be trusted
+ */
+function matchMultiBuys(products, multiBuys) {
+  const cents = (n) => Math.round(n * 100);
+  const quantities = new Map();
+  const doubtful = new Set();
+  for (const m of Array.isArray(multiBuys) ? multiBuys : []) {
+    const at = (amount) => products.map((_, n) => n).filter(n => !quantities.has(n) && cents(products[n].amount) === cents(amount));
+    const matches = at(m.quantity * m.unit_price);
+    if (matches.length) {
+      quantities.set(matches[0], m.quantity);
+      // Two different items at the same total: it could be either one.
+      if (new Set(matches.map(n => costcoCode(products[n].code))).size > 1) matches.forEach(n => doubtful.add(n));
+      continue;
+    }
+    // The reader gave a unit price instead of the line total, or misread a number.
+    const units = at(m.unit_price);
+    (units.length ? units : products.keys()).forEach(n => doubtful.add(n));
+  }
+  return { quantities, doubtful };
+}
+
+/**
  * Turn one extracted receipt into the items worth watching.
  *
  * Works from the raw extraction rather than the split's netted items, because
@@ -124,7 +154,7 @@ function groupUnits(units) {
  * An item is `uncertain` when the price paid cannot be trusted. Those are saved
  * and listed, but never alerted on until someone corrects them.
  */
-export function buildCostcoItems({ items = [], discounts = [], total_amount: total, tax_amount: tax } = {}) {
+export function buildCostcoItems({ items = [], discounts = [], multi_buys: multiBuys = [] } = {}) {
   const products = [];
   const savings = [];
   let skipped = 0;
@@ -139,31 +169,25 @@ export function buildCostcoItems({ items = [], discounts = [], total_amount: tot
     if (amount > 0 && Number.isFinite(amount)) savings.push({ code: costcoCode(d.applies_to_code ?? d.code), amount });
   }
 
-  // Do the lines add up to the printed total? If not, a multi-unit line may
-  // hold a unit price instead of a line total, so its per-unit price is a guess.
-  const sum = round2(products.reduce((s, p) => s + p.amount, 0) - savings.reduce((s, d) => s + d.amount, 0));
-  const extra = Number(total) - sum - (Number(tax) || 0);
-  const reconciles = Number.isFinite(extra)
-    && extra > -0.05
-    && extra <= 0.05;
+  const { quantities, doubtful } = matchMultiBuys(products, multiBuys);
 
   const byCode = new Map();
-  for (const p of products) {
+  products.forEach((p, n) => {
     const code = costcoCode(p.code);
-    if (!code) { skipped++; continue; }
-    const rawQty = p.quantity == null ? 1 : Number(p.quantity);
-    const wholeQty = Number.isInteger(rawQty) && rawQty >= 1 && rawQty <= 99;
-    const qty = wholeQty ? rawQty : 1;
+    if (!code) { skipped++; return; }
+    const quantity = quantities.get(n) || 1;
+    // A fractional quantity is a weight.
+    const byWeight = p.sold_by_weight === true || !Number.isInteger(quantity);
+    const qty = byWeight ? 1 : quantity;
     const gross = round2(p.amount / qty);
 
     const item = byCode.get(code) || { code, name: String(p.name || 'Item').trim().slice(0, 80) || 'Item', units: [], printed: 0, byWeight: false, uncertain: false };
     item.printed += 1;
-    // A fractional quantity is a weight.
-    if (p.sold_by_weight === true || !wholeQty) item.byWeight = true;
-    if (qty > 1 && (!reconciles || Math.abs(gross * qty - p.amount) > 0.02)) item.uncertain = true;
+    if (byWeight) item.byWeight = true;
+    if (doubtful.has(n)) item.uncertain = true;
     for (let i = 0; i < qty; i++) item.units.push({ gross, each: gross });
     byCode.set(code, item);
-  }
+  });
 
   const orphans = [];
   const savedByCode = new Map();
@@ -316,6 +340,9 @@ export function parseSavingsPage(html, today) {
  */
 const looksLikeShelfPrice = (n) => [7, 9].includes(Math.round(n * 100) % 10);
 
+/** Exactly 2×, 3×… the other price means a missed quantity, not a sale. */
+const looksLikeMultiple = (a, b) => Math.round(a / b) >= 2 && Math.abs(a / b - Math.round(a / b)) < 0.01;
+
 const units = (item) => item.lines.flatMap(l => Array.from({ length: l.qty }, () => l));
 
 /**
@@ -356,6 +383,7 @@ export function findDrops({ receipt, others = [], sale = null, today }) {
       if (!match || !match.lines.every(l => looksLikeShelfPrice(l.gross)) || !item.lines.every(l => looksLikeShelfPrice(l.gross))) continue;
       // An instant saving on that receipt may be over by now. The page says which
       // sales are running, so when it is readable compare shelf prices only.
+      if (item.lines.some(a => match.lines.some(b => looksLikeMultiple(a.gross, b.gross)))) continue;
       const each = Math.min(...match.lines.map(l => (sale ? l.gross : l.each)));
       if (!best || each < best.each) best = { each, seenOn: o.purchaseDate };
     }

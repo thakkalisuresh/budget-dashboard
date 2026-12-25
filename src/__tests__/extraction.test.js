@@ -142,6 +142,13 @@ describe('sanitizeExtraction', () => {
     ]);
   });
 
+  it('keeps only usable multi_buys', () => {
+    const r = sanitizeExtraction({ reward_category: 'Misc', multi_buys: [{ quantity: '2', unit_price: 5.29 }, { quantity: 0, unit_price: 1 }, null, { quantity: 2 }] });
+    expect(r.multi_buys).toEqual([{ quantity: 2, unit_price: 5.29 }]);
+    expect(sanitizeExtraction({ multi_buys: null }).multi_buys).toEqual([]);
+    expect(sanitizeExtraction({}).multi_buys).toBeUndefined();
+  });
+
   it('coerces a non-array discounts field to an empty array', () => {
     expect(sanitizeExtraction({ discounts: null, reward_category: 'Misc' }).discounts).toEqual([]);
   });

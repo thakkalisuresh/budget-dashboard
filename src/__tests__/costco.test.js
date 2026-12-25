@@ -33,14 +33,15 @@ describe('buildCostcoItems', () => {
     expect(it1.uncertain).toBe(false);
   });
   it('splits a multi-buy line into a unit price', () => {
-    expect(one(buildCostcoItems({ items: [item('1111111', 14.97, { quantity: 3 })], total_amount: 14.97 })).lines)
+    expect(one(buildCostcoItems({ items: [item('1111111', 14.97)], multi_buys: [{ quantity: 3, unit_price: 4.99 }] })).lines)
       .toEqual([{ qty: 3, each: 4.99, gross: 4.99 }]);
   });
   it('handles one saving covering a whole multi-buy line, and one per unit', () => {
-    const line = [item('1111111', 39.98, { quantity: 2 })];
-    expect(one(buildCostcoItems({ items: line, discounts: [{ applies_to_code: '1111111', amount: 8 }], total_amount: 31.98 })).lines)
+    const line = [item('1111111', 39.98)];
+    const multi_buys = [{ quantity: 2, unit_price: 19.99 }];
+    expect(one(buildCostcoItems({ items: line, multi_buys, discounts: [{ applies_to_code: '1111111', amount: 8 }], total_amount: 31.98 })).lines)
       .toEqual([{ qty: 2, each: 15.99, gross: 19.99 }]);
-    expect(one(buildCostcoItems({ items: line, discounts: [{ applies_to_code: '1111111', amount: 4 }, { applies_to_code: '1111111', amount: 4 }], total_amount: 31.98 })).lines)
+    expect(one(buildCostcoItems({ items: line, multi_buys, discounts: [{ applies_to_code: '1111111', amount: 4 }, { applies_to_code: '1111111', amount: 4 }], total_amount: 31.98 })).lines)
       .toEqual([{ qty: 2, each: 15.99, gross: 19.99 }]);
   });
   it('keeps units apart when only one got the saving', () => {
@@ -58,17 +59,20 @@ describe('buildCostcoItems', () => {
     const { items } = buildCostcoItems({ items: [item('1860911', 17.99), item('2222222', 5.99)], discounts: [{ applies_to_code: null, amount: 4 }], total_amount: 19.98 });
     expect(items.every(i => i.uncertain)).toBe(true);
   });
-  it('distrusts a multi-buy price when the receipt does not add up', () => {
-    // The model returned the unit price instead of the line total.
-    const { items } = buildCostcoItems({ items: [item('1111111', 4.99, { quantity: 3 }), item('2222222', 5.99)], total_amount: 20.96, tax_amount: 0 });
-    expect(items.map(i => i.uncertain)).toEqual([true, false]);
+  it('gives "2 @" to the item it adds up to, not the one printed before it', () => {
+    // From a real receipt: the reader credited "2 @ 5.29" to the shirt above.
+    const { items } = buildCostcoItems({ items: [item('2023676', 14.99), item('1738408', 10.58)], multi_buys: [{ quantity: 2, unit_price: 5.29 }] });
+    expect(items.map(i => [i.lines[0].qty, i.lines[0].each, i.uncertain])).toEqual([[1, 14.99, false], [2, 5.29, false]]);
   });
-  it('distrusts a multi-buy price when unread tax could be hiding the gap', () => {
-    const { items } = buildCostcoItems({ items: [item('1111111', 4.99, { quantity: 3 }), item('2222222', 180)], total_amount: 194.97, tax_amount: null });
-    expect(items.map(i => i.uncertain)).toEqual([true, false]);
+  it('distrusts items when a "2 @" line fits more than one, or none', () => {
+    const flags = (amounts, m) => buildCostcoItems({ items: amounts.map((a, i) => item(`100000${i}`, a)), multi_buys: [m] }).items.map(i => i.uncertain);
+    expect(flags([9.98, 9.98, 5], { quantity: 2, unit_price: 4.99 })).toEqual([true, true, false]);
+    // The reader returned the unit price instead of the line total.
+    expect(flags([4.99, 5.99], { quantity: 3, unit_price: 4.99 })).toEqual([true, false]);
+    expect(flags([7, 8], { quantity: 2, unit_price: 4.99 })).toEqual([true, true]);
   });
   it('marks weights, and skips lines without an item number', () => {
-    const r = buildCostcoItems({ items: [item('33333', 18.42, { sold_by_weight: true }), item('44444', 7.1, { quantity: 1.42 }), item(null, 3)], total_amount: 28.52 });
+    const r = buildCostcoItems({ items: [item('33333', 18.42, { sold_by_weight: true }), item('44444', 7.1), item(null, 3)], multi_buys: [{ quantity: 1.42, unit_price: 5 }] });
     expect(r.items.map(i => i.byWeight)).toEqual([true, true]);
     expect(r.skipped).toBe(1);
   });
@@ -184,6 +188,10 @@ describe('findDrops', () => {
       expect(run(here, null, [cheap('KIRKLAND  #8')])).toHaveLength(1);
       expect(run(here, null, [cheap('')])).toHaveLength(1);
     });
+  });
+  it('does not mistake a missed quantity for a drop', () => {
+    const paneer = (id, purchaseDate, each) => receipt({ id, purchaseDate, items: [{ code: '1550956', name: 'Paneer', lines: [{ qty: 1, each, gross: each }] }] });
+    expect(run(paneer('a', '2026-12-10', 28.17), null, [paneer('b', '2026-12-20', 9.39)])).toEqual([]);
   });
   it('does not mistake a lighter package for a drop', () => {
     const meat = (id, purchaseDate, each) => receipt({ id, purchaseDate, items: [{ code: '33333', name: 'Beef', lines: [{ qty: 1, each, gross: each }] }] });

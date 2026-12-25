@@ -61,10 +61,10 @@ const RECEIPT = {
   store_name: 'COSTCO WHOLESALE', purchase_date: '2026-12-10', total_amount: 52.95, tax_amount: 0, currency: 'USD',
   payment_method: null, reward_category: 'Grocery', is_transfer: false, warehouse: 'Kirkland #8',
   items: [
-    { name: 'ORG MILK', code: '1000001', amount: 14.99, item_category: 'Grocery', quantity: 1 },
-    { name: 'CHICKEN <BIG>', code: '1000002', amount: 37.96, item_category: 'Grocery', quantity: 4 },
+    { name: 'ORG MILK', code: '1000001', amount: 14.99, item_category: 'Grocery' },
+    { name: 'CHICKEN <BIG>', code: '1000002', amount: 37.96, item_category: 'Grocery' },
   ],
-  discounts: [],
+  discounts: [], multi_buys: [{ quantity: 4, unit_price: 9.49 }],
 };
 const photo = async (over = {}, userId) => {
   h.extraction = { ok: true, transactions: [{ ...structuredClone(RECEIPT), ...over }] };
@@ -214,7 +214,7 @@ describe('the scheduled check', () => {
     expect((await check()).drops).toBe(0);
   });
   it('reports an unreadable page instead of claiming no drops, and still compares receipts', async () => {
-    await log({ purchase_date: '2026-12-20', total_amount: 12.99, items: [{ name: 'ORG MILK', code: '1000001', amount: 12.99, item_category: 'Grocery' }] });
+    await log({ purchase_date: '2026-12-20', total_amount: 12.99, multi_buys: [], items: [{ name: 'ORG MILK', code: '1000001', amount: 12.99, item_category: 'Grocery' }] });
     const r = await runCostcoCheck({ fetchSale: async () => { throw new Error('HTTP 403'); } });
     expect(r).toMatchObject({ pageError: 'HTTP 403', sent: 1 });
     expect(h.errors).toEqual([['CST-001', 'HTTP 403']]);
