@@ -1,7 +1,8 @@
 /**
  * AI-powered receipt extraction — Gemini primary, Claude fallback.
- * Fallback chain: gemini-2.5-flash → gemini-2.5-pro
- *               → claude-sonnet-4-6 → claude-haiku-4-5
+ * Photos and PDFs: gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash-lite
+ *                  → Groq (photos only) → claude-sonnet-4-6 → claude-haiku-4-5
+ * Typed text:      Groq → gemini-3.5-flash-lite → Claude
  * Files in lib/ are shared modules, not standalone deployed functions.
  */
 
@@ -13,10 +14,15 @@ const GEMINI_URL        = 'https://generativelanguage.googleapis.com/v1beta/mode
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const ANTHROPIC_URL     = 'https://api.anthropic.com/v1/messages';
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'];  // flash = fast/cheap primary, pro = fallback
+// On 9 real Costco photos, read twice each, 3.8 and 3.6 got 146 of 146 items
+// right and 3.5-flash-lite 144, but they take about 10 s a read against 2 s.
+const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+// Typed text needs speed: the wallet webhook has 30 s in all.
+const GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite';
 const CLAUDE_MODELS = ['claude-sonnet-4-6', 'claude-haiku-4-5'];
 const PRIMARY_MODEL = GEMINI_MODELS[0];
-const MAX_RETRIES   = 2;
+const VISION_RETRIES = 1;  // slow reads: leave time for the fallbacks within the bot's 120 s
+const TEXT_RETRIES   = 2;
 
 const CATEGORIES = [
   'Grocery', 'Eating Out', 'Misc', 'Travel', 'Thakkali', 'Entertainment',
@@ -537,7 +543,7 @@ const isPdf = (mediaType) => mediaType === 'application/pdf';
 /** Image/PDF chain: Gemini leads, Groq covers, Claude is the last straw. */
 function visionSteps(base64, mediaType, userPrompt) {
   const steps = [
-    { label: PRIMARY_MODEL, retries: MAX_RETRIES, run: () => callGemini(PRIMARY_MODEL, base64, mediaType, userPrompt) },
+    { label: PRIMARY_MODEL, retries: VISION_RETRIES, run: () => callGemini(PRIMARY_MODEL, base64, mediaType, userPrompt) },
     ...GEMINI_MODELS.slice(1).map(model => ({ label: model, run: () => callGemini(model, base64, mediaType, userPrompt) })),
   ];
   // Groq documents image input only — sending it a PDF would burn a step to
@@ -622,8 +628,7 @@ export async function extractTransactionText(text, { detectNonPurchase = false }
   // leads and the heavier providers are the fallback.
   const res = await runChain('extractTransactionText', [
     { label: GROQ_TEXT_MODEL, retries: 1, run: () => callGroqText(text, opts) },
-    { label: PRIMARY_MODEL, retries: MAX_RETRIES, run: () => callGeminiText(PRIMARY_MODEL, text, opts) },
-    ...GEMINI_MODELS.slice(1).map(model => ({ label: model, run: () => callGeminiText(model, text, opts) })),
+    { label: GEMINI_TEXT_MODEL, retries: TEXT_RETRIES, run: () => callGeminiText(GEMINI_TEXT_MODEL, text, opts) },
     ...CLAUDE_MODELS.map(model => ({ label: model, run: () => callClaudeText(model, text, opts) })),
   ]);
   if (!res.ok) return res;

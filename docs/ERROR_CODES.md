@@ -326,7 +326,7 @@ and in the daily Telegram digest.
 
 **Why it happens.** Gemini or Claude returned a non-2xx while reading a receipt. 429 means rate limited.
 
-**What to do.** Retry. The chain falls back gemini-flash → gemini-pro → Claude, so seeing this repeatedly means several providers failed.
+**What to do.** Retry. The chain falls back Gemini → Groq → Claude, so seeing this repeatedly means several providers failed.
 
 ### EXTR-002
 
@@ -356,7 +356,7 @@ and in the daily Telegram digest.
 
 **All extraction models exhausted** · `fatal`
 
-**Why it happens.** Every model in the fallback chain failed — gemini-flash, then gemini-pro, then Claude. The receipt was not read at all.
+**Why it happens.** Every model in the fallback chain failed — Gemini, then Groq, then Claude. The receipt was not read at all.
 
 **What to do.** Almost always a key or quota problem across providers at once, or a total outage. Check CFG-003 and CFG-004, then provider status.
 

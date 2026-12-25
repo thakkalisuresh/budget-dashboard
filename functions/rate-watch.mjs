@@ -33,7 +33,7 @@ import {
 } from './lib/secrets.mjs';
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 /** A rate below this delta from the stored value is "unchanged" — float noise, not a move. */
 const MIN_DELTA = 0.01;

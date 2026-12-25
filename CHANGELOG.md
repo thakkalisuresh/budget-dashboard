@@ -11,6 +11,11 @@
 - **Receipt extraction** also returns `sold_by_weight` per item, `warehouse`, and the receipt's "2 @ 13.99" lines as `multi_buys`. Code, not the AI, matches those to items by price: on 15 real receipts the AI credited 14 of 132 quantities to the wrong item.
 - **New error codes** CST-001 to CST-003.
 
+### Changed: receipt-reading models
+
+- Google retired `gemini-2.5-flash` and `gemini-2.5-pro` on 2026-12-01 and was answering the bot's requests with `gemini-3.5-flash-lite`. **Receipt photos and PDFs sent to the bot now use `gemini-3.8-flash`**, then `gemini-3.6-flash` and `gemini-3.5-flash-lite` as fallbacks. On 9 real Costco photos read twice, 3.8 got 146 of 146 items right against 143 before. Reads take about 10 seconds instead of 2.
+- Typed expenses and phone alerts (Gemini as Groq's backup) and the savings-rate check use `gemini-3.5-flash-lite` by name, which is what was already answering.
+
 ### Notes
 
 - Not covered: products the page lists as "Item numbers vary", local markdowns, and receipts scanned in the web app.

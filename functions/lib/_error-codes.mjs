@@ -199,7 +199,7 @@ export const ERROR_CODES = {
     title: 'Vision model API error',
     severity: 'fatal',
     cause: 'Gemini or Claude returned a non-2xx while reading a receipt. 429 means rate limited.',
-    fix: 'Retry. The chain falls back gemini-flash → gemini-pro → Claude, so seeing this repeatedly means several providers failed.',
+    fix: 'Retry. The chain falls back Gemini → Groq → Claude, so seeing this repeatedly means several providers failed.',
   },
   'EXTR-002': {
     title: 'Model returned no usable JSON',
@@ -223,7 +223,7 @@ export const ERROR_CODES = {
   'EXTR-005': {
     title: 'All extraction models exhausted',
     severity: 'fatal',
-    cause: 'Every model in the fallback chain failed — gemini-flash, then gemini-pro, then Claude. The receipt was not read at all.',
+    cause: 'Every model in the fallback chain failed — Gemini, then Groq, then Claude. The receipt was not read at all.',
     fix: 'Almost always a key or quota problem across providers at once, or a total outage. Check CFG-003 and CFG-004, then provider status.',
   },
 
