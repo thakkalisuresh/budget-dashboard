@@ -150,13 +150,32 @@ describe('saving a receipt', () => {
     await log({ store_name: 'Costco Gas' });
     expect(receipts()).toEqual([]);
   });
-  it('asks for a date it could not read, then watches from it', async () => {
+  it('assumes today when the photo cuts off the date, and takes a correction', async () => {
     await log({ purchase_date: null });
+    expect(last()).toContain('so I assumed today');
+    expect(receipts()[0]).toMatchObject({ purchaseDate: '2026-12-10', dateAssumed: true });
+    await say('COSTCO');
+    expect(last()).toContain('Dec 10 (assumed)');
+    await say('COSTCO DATE 12/9');
+    expect(last()).toContain('until Jan 8');
+    expect(last()).not.toContain('assumed');
+    expect(receipts()[0]).toMatchObject({ purchaseDate: '2026-12-09', dateAssumed: false });
+  });
+  it('takes the real date from a later copy, and never the other way round', async () => {
+    await log({ purchase_date: null });
+    await log({ purchase_date: '2026-12-08' });
+    await log({ purchase_date: null });
+    expect(receipts()).toHaveLength(1);
+    expect(receipts()[0]).toMatchObject({ purchaseDate: '2026-12-08', dateAssumed: false, expiresOn: '2027-01-07' });
+  });
+  it('asks instead of assuming for a past receipt sent with ADD', async () => {
+    await say('COSTCO ADD');
+    await photo({ purchase_date: null });
     expect(last()).toContain('COSTCO DATE');
+    expect(receipts()[0].purchaseDate).toBeNull();
     at('2026-12-24');
     expect((await check()).drops).toBe(0);
     await say('COSTCO DATE 12/9');
-    expect(last()).toContain('until Jan 8');
     expect((await check()).sent).toBe(1);
   });
 });

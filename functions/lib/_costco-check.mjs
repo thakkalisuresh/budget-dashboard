@@ -85,7 +85,7 @@ function describe(n, i, receipt, today) {
   return [
     `<b>${i}. ${esc(n.name)}</b> (item ${n.code})${n.kind === 'reminder' ? ' ⏰ last call' : ''}`,
     `   Paid ${usd(n.paid)}${qty}, now ${usd(n.newPrice)}. Get back about <b>${usd(n.back)}</b>`,
-    `   Ask ${when} · bought ${fmtDate(receipt.purchaseDate)} at ${esc(where)}`,
+    `   Ask ${when} · ${receipt.dateAssumed ? 'logged' : 'bought'} ${fmtDate(receipt.purchaseDate)} at ${esc(where)}`,
     ...(n.source === 'receipt' ? [`   Seen on your ${fmtDate(n.seenOn)} receipt, so check it's still that price`] : []),
   ].join('\n');
 }

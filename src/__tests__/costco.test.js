@@ -187,6 +187,8 @@ describe('findDrops', () => {
       expect(run(here, null, [cheap('Tacoma #95')])).toEqual([]);
       expect(run(here, null, [cheap('KIRKLAND  #8')])).toHaveLength(1);
       expect(run(here, null, [cheap('')])).toHaveLength(1);
+      // Paper receipts pad the number: "Seattle #01" is the app's "SEATTLE #1".
+      expect(run(receipt({ warehouse: 'Seattle #01' }), null, [cheap('SEATTLE #1')])).toHaveLength(1);
     });
   });
   it('does not mistake a missed quantity for a drop', () => {

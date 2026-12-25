@@ -80,9 +80,10 @@ export function isCostcoPurchase(vendor) {
 }
 export const isOnlineVendor = (vendor) => /costco\s*\.\s*com/i.test(String(vendor || ''));
 
-/** Two receipts known to be from different warehouses ("Kirkland #8", "Tacoma #95"). */
+/** Two receipts known to be from different warehouses ("Kirkland #8", "Tacoma #95").
+ *  Paper prints "#01" where the app prints "#1". */
 function differentWarehouse(a, b) {
-  const key = (w) => /#\s*(\d+)/.exec(w || '')?.[1] || String(w || '').toLowerCase().replace(/[^a-z]/g, '');
+  const key = (w) => /#\s*0*(\d+)/.exec(w || '')?.[1] || String(w || '').toLowerCase().replace(/[^a-z]/g, '');
   const [x, y] = [key(a), key(b)];
   // A name against a number can't be compared, so it isn't a known difference.
   return Boolean(x && y) && /\d/.test(x) === /\d/.test(y) && x !== y;
@@ -240,7 +241,8 @@ export function receiptId({ purchaseDate, total, items }) {
  */
 export function sameReceipt(a, b) {
   if (Math.abs(a.total - b.total) > 0.005) return false;
-  if (a.purchaseDate && b.purchaseDate && a.purchaseDate !== b.purchaseDate) return false;
+  const known = (r) => r.purchaseDate && !r.dateAssumed;
+  if (known(a) && known(b) && a.purchaseDate !== b.purchaseDate) return false;
   const codes = new Set(a.items.map(i => i.readCode || i.code));
   const shared = b.items.filter(i => codes.has(i.readCode || i.code)).length;
   return shared > 0 && shared >= Math.max(a.items.length, b.items.length) / 2;

@@ -50,7 +50,8 @@ function watchLine({ doc, existed }, today) {
   if (doc.expiresOn < today) return `👀 Bought more than ${WINDOW_DAYS} days ago, so there's nothing left to claim.`;
   const check = doc.items.filter(i => i.uncertain).length;
   return `👀 ${existed ? 'Already watching' : 'Watching'} ${plural(doc.items.length, 'item')} for price drops until ${fmtDate(doc.expiresOn)}.`
-    + (check ? ` ${check} need${check === 1 ? 's' : ''} checking: send COSTCO.` : '');
+    + (check ? ` ${check} need${check === 1 ? 's' : ''} checking: send COSTCO.` : '')
+    + (doc.dateAssumed ? "\nI couldn't see the purchase date, so I assumed today. If that's wrong, send COSTCO DATE 12/20 (the real date)." : '');
 }
 
 /**
@@ -69,8 +70,11 @@ export async function watchLoggedReceipt(ctx, { receipt, driveFileId, splitId, e
       .map(i => ({ ...i, category: allItems.find(a => costcoCode(a.code) === i.code)?.category || null }))
       .filter(i => logged.has(i.category));
     if (!items.length) return null;
+    // Photos often cut off the date at the bottom of the receipt. The expense is
+    // dated today in that case, so the watch is too, until COSTCO DATE says otherwise.
+    const dated = receipt.purchaseDate ? {} : { purchaseDate: today, dateAssumed: true };
     const saved = await withTimeout(saveReceipt({
-      ...receipt, items,
+      ...receipt, ...dated, items,
       userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: driveFileId || null,
       rows: entries.map(e => ({ splitId, category: e.category, uuid: e.uuid, sheetId: e.sheetId })),
     }, { today }));
@@ -150,7 +154,7 @@ const HELP = [
   '• COSTCO ADD: save past receipts without logging them',
   '• COSTCO FIX 3 price 12.99 (or number 1234567, or qty 2)',
   '• COSTCO REMOVE 3',
-  '• COSTCO DATE 12/20: set a date I couldn\'t read',
+  '• COSTCO DATE 12/20: set a date I couldn\'t see',
   '• COSTCO CHECK: test the price check now',
   '• COSTCO ALERTS ON / OFF: for everyone using this bot',
 ].join('\n');
@@ -213,7 +217,7 @@ async function sendList(ctx) {
   const entries = [];
   const lines = [];
   for (const r of receipts) {
-    lines.push('', `<b>${r.purchaseDate ? `${fmtDate(r.purchaseDate)} · ends ${fmtDate(r.expiresOn)}` : '⚠️ Date missing: send COSTCO DATE 12/20'}</b>`);
+    lines.push('', `<b>${r.purchaseDate ? `${fmtDate(r.purchaseDate)}${r.dateAssumed ? ' (assumed)' : ''} · ends ${fmtDate(r.expiresOn)}` : '⚠️ Date missing: send COSTCO DATE 12/20'}</b>`);
     for (const item of r.items) {
       entries.push({ id: r.id, code: item.code });
       lines.push(itemLine(entries.length, item, r.alerts?.[item.code]));
@@ -320,9 +324,9 @@ async function setDate(ctx, raw) {
   const parsed = normalizePurchaseDate(full);
   const date = isIsoDate(parsed) && parsed > today ? `${Number(parsed.slice(0, 4)) - 1}${parsed.slice(4)}` : repairPurchaseYear(parsed, today);
   if (!isIsoDate(date) || date > today) return ctx.send('Send the date on the receipt, like: COSTCO DATE 12/20');
-  const undated = (await mine(ctx)).filter(r => !r.purchaseDate).sort((a, b) => a.savedAt.localeCompare(b.savedAt)).pop();
+  const undated = (await mine(ctx)).filter(r => !r.purchaseDate || r.dateAssumed).sort((a, b) => a.savedAt.localeCompare(b.savedAt)).pop();
   if (!undated) return ctx.send('No Costco receipt is waiting for a date.');
-  const doc = await editReceipt(undated.id, ctx.userId, (d) => ({ ...d, purchaseDate: date, expiresOn: addDays(date, WINDOW_DAYS) }));
+  const doc = await editReceipt(undated.id, ctx.userId, (d) => ({ ...d, purchaseDate: date, dateAssumed: false, expiresOn: addDays(date, WINDOW_DAYS) }));
   return ctx.send(doc ? watchLine({ doc, existed: false }, today) : 'No Costco receipt is waiting for a date.');
 }
 

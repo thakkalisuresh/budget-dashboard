@@ -45,8 +45,9 @@ export async function saveReceipt({ rows = [], manual = false, ...receipt }, { t
   const doc = await mutate(id, (cur) => {
     existed = cur?.status === 'active';
     if (existed) {
-      const dated = !cur.purchaseDate && receipt.purchaseDate
-        ? { purchaseDate: receipt.purchaseDate, expiresOn: addDays(receipt.purchaseDate, WINDOW_DAYS) } : {};
+      const better = receipt.purchaseDate && (!cur.purchaseDate || (cur.dateAssumed && !receipt.dateAssumed));
+      const dated = better
+        ? { purchaseDate: receipt.purchaseDate, dateAssumed: Boolean(receipt.dateAssumed), expiresOn: addDays(receipt.purchaseDate, WINDOW_DAYS) } : {};
       return { ...cur, ...dated, manual: cur.manual || manual, rows: [...cur.rows, ...rows] };
     }
     return {
