@@ -323,6 +323,11 @@ async function locateExpenseRow({ category, uuid, sheetId }) {
   return { sheetTab, rowIndex };
 }
 
+/** Is this expense still on the sheet, in whatever category it now lives? */
+export async function expenseRowExists({ category, uuid, sheetId }) {
+  return (await locateExpenseRow({ category, uuid, sheetId })).rowIndex !== -1;
+}
+
 /**
  * Overwrite just the amount (column E) of an existing expense row, found by
  * UUID. Used by the bot's item-level split correction, which shifts one line

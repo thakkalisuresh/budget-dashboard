@@ -34,6 +34,10 @@ export { categoryAudit } from './category-audit.mjs';
 
 // Daily backend error digest (scheduled). See docs/ERROR_CODES.md.
 export { errorDigest } from './error-digest.mjs';
+
+// Costco price drops on recent receipts (scheduled; Monday & Thursday).
+export { costcoPriceWatch } from './costco-watch.mjs';
+
 // Invest tab — Finnhub quotes proxy (key stays server-side).
 export { quotes } from './quotes.mjs';
 // Invest tab — Indian mutual-fund NAVs (AMFI + mfapi.in), no secrets beyond the allowlist.

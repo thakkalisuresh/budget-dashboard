@@ -167,7 +167,7 @@ async function callGroqVision(base64, mediaType) {
 }
 
 async function callGeminiVision(base64, mediaType) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -363,7 +363,7 @@ console.log(`\n${'='.repeat(72)}\nRESULTS  (n=${sample.length})\n${'='.repeat(72
 for (const provider of PROVIDERS) {
   const s = stats[provider];
   const attempted = s.ok + s.failed;
-  console.log(`\n${provider.toUpperCase()}  [${provider === 'groq' ? GROQ_VISION_MODEL : 'gemini-2.5-flash'}]`);
+  console.log(`\n${provider.toUpperCase()}  [${provider === 'groq' ? GROQ_VISION_MODEL : 'gemini-3.8-flash'}]`);
   console.log(`  API succeeded      ${s.ok}/${attempted}  (${pct(s.ok, attempted)})`);
   console.log(`  Reproduced the row ${s.matched}/${s.ok}  (${pct(s.matched, s.ok)})   ← the number that matters`);
   console.log(`  Amount exact       ${s.amountExact}/${s.matched}  (${pct(s.amountExact, s.matched)})`);
