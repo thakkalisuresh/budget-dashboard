@@ -13,7 +13,7 @@ export function createFakeDb() {
   const ref = (id) => ({
     id,
     async get() { await Promise.resolve(); return snap(id); },
-    async set(value) { await Promise.resolve(); docs.set(id, structuredClone(value)); },
+    async set(value, opts) { await Promise.resolve(); docs.set(id, structuredClone(opts?.merge ? { ...docs.get(id), ...value } : value)); },
     async delete() { await Promise.resolve(); docs.delete(id); },
   });
   const snap = (id) => ({
@@ -25,7 +25,17 @@ export function createFakeDb() {
   return {
     docs,
     state,
-    collection: () => ({ doc: ref }),
+    // One namespace for every collection: a `where` only sees docs that have the
+    // field, which is how Firestore treats a missing field too.
+    collection: () => ({
+      doc: ref,
+      where: (field, op, value) => ({
+        async get() {
+          if (op !== '>=') throw new Error(`fake-firestore: where ${op} not supported`);
+          return { docs: [...docs.keys()].filter(id => docs.get(id)?.[field] >= value).map(snap) };
+        },
+      }),
+    }),
     runTransaction(fn) {
       const run = async () => {
         if (state.failTransactions) throw new Error('firestore unavailable');

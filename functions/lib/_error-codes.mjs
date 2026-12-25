@@ -456,6 +456,26 @@ export const ERROR_CODES = {
     fix: 'Expected user error. Send an image, or a screenshot instead of a large PDF.',
   },
 
+  /* ── CST: Costco price checks ─────────────────────────────────────────── */
+  'CST-001': {
+    title: 'Costco price check could not read the savings page',
+    severity: 'degraded',
+    cause: "Costco's US savings page did not load, was blocked, or changed so that sale dates or most prices could not be found. Saved receipts were still compared with each other, but advertised sales were not.",
+    fix: 'Send COSTCO CHECK to the bot to try again. If it keeps failing, open https://www.costco.com/warehouse-savings.html: if the page looks normal, parseSavingsPage in functions/lib/_costco.mjs needs updating.',
+  },
+  'CST-002': {
+    title: 'Costco receipt not saved for price checks',
+    severity: 'degraded',
+    cause: 'Firestore refused a read or write to costco_receipts. The expense itself was logged normally.',
+    fix: 'Usually transient. To watch a receipt that was missed, send COSTCO ADD and then its photo.',
+  },
+  'CST-003': {
+    title: 'Costco price alert not delivered',
+    severity: 'degraded',
+    cause: 'Telegram refused the alert, or it was sent but could not be recorded.',
+    fix: 'The next check (Monday or Thursday) tries again. If it repeats, check TELEGRAM_BOT_TOKEN and that the person has not blocked the bot.',
+  },
+
   /* ── INV: Investments & rate-watch ────────────────────────────────────── */
   'INV-001': {
     title: 'Rate-watch scan failed',

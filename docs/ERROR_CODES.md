@@ -3,7 +3,7 @@
 > **Generated file — do not edit by hand.**
 > Source of truth: `functions/lib/_error-codes.mjs`. Regenerate with `npm run errdoc`.
 
-68 codes across 14 domains.
+71 codes across 15 domains.
 
 Codes appear wherever the failure surfaces: in the bot's reply, on the
 dashboard crash screen, in the wallet webhook response body, in Cloud Logging,
@@ -89,6 +89,9 @@ and in the daily Telegram digest.
 | [`WEB-002`](#web-002) | degraded | Unhandled promise rejection in the dashboard |
 | [`WEB-003`](#web-003) | degraded | Offline — write refused |
 | [`WEB-004`](#web-004) | fatal | Receipt file rejected |
+| [`CST-001`](#cst-001) | degraded | Costco price check could not read the savings page |
+| [`CST-002`](#cst-002) | degraded | Costco receipt not saved for price checks |
+| [`CST-003`](#cst-003) | degraded | Costco price alert not delivered |
 | [`INV-001`](#inv-001) | degraded | Rate-watch scan failed |
 
 ## CFG — Configuration & secrets
@@ -652,6 +655,32 @@ and in the daily Telegram digest.
 **Why it happens.** Unsupported file type, or a PDF over the size limit.
 
 **What to do.** Expected user error. Send an image, or a screenshot instead of a large PDF.
+
+## CST — Costco price checks
+
+### CST-001
+
+**Costco price check could not read the savings page** · `degraded`
+
+**Why it happens.** Costco's US savings page did not load, was blocked, or changed so that sale dates or most prices could not be found. Saved receipts were still compared with each other, but advertised sales were not.
+
+**What to do.** Send COSTCO CHECK to the bot to try again. If it keeps failing, open https://www.costco.com/warehouse-savings.html: if the page looks normal, parseSavingsPage in functions/lib/_costco.mjs needs updating.
+
+### CST-002
+
+**Costco receipt not saved for price checks** · `degraded`
+
+**Why it happens.** Firestore refused a read or write to costco_receipts. The expense itself was logged normally.
+
+**What to do.** Usually transient. To watch a receipt that was missed, send COSTCO ADD and then its photo.
+
+### CST-003
+
+**Costco price alert not delivered** · `degraded`
+
+**Why it happens.** Telegram refused the alert, or it was sent but could not be recorded.
+
+**What to do.** The next check (Monday or Thursday) tries again. If it repeats, check TELEGRAM_BOT_TOKEN and that the person has not blocked the bot.
 
 ## INV — Investments & rate-watch
 

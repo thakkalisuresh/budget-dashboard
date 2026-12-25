@@ -43,6 +43,10 @@ import { buildSplitNote, buildCategoryItems } from './_split-notes.mjs';
 import { txNoteKey } from './_transaction-notes.mjs';
 import { applyDiscounts } from './_receipt-discounts.mjs';
 import { runToolLoop } from './_agent.mjs';
+import {
+  costcoReceiptFrom, watchLoggedReceipt, unwatchSplit, followSplitFix, isCostcoAddMode,
+  handleCostcoAddReceipt, isCostcoCommand, handleCostcoCommand, handleCostcoCallback,
+} from './_costco-bot.mjs';
 import { AMOUNT_PENDING_PREFIX, parseReplyAmount, listAmountPending, completeAmountPending } from './_amount-pending.mjs';
 
 const DAILY_LIMIT    = 50;
@@ -222,6 +226,11 @@ export async function handleTextReply(ctx, text) {
     return await handleLearnCallback(ctx, text.slice('lrn:'.length));
   }
 
+  // ── Costco price-drop buttons ──
+  if (text.startsWith('cpa:')) {
+    return await handleCostcoCallback(ctx, text.slice('cpa:'.length));
+  }
+
   const normalized = text.trim().toUpperCase();
 
   // ── R10: capturing a typed value for a button-driven field edit ──
@@ -280,7 +289,7 @@ export async function handleTextReply(ctx, text) {
       `salary_pending:${userId}`, `budget_pending:${userId}`,
       `new_month_wizard:${userId}`, `delete_pending:${userId}`,
       `awaiting_edit:${userId}`, `awaiting_attach:${userId}`,
-      `awaiting_add:${userId}`, MULTI_KEY(userId),
+      `awaiting_add:${userId}`, `awaiting_costco:${userId}`, MULTI_KEY(userId),
     ]) {
       try {
         const val = await store.get(key, { type: 'json' });
@@ -355,6 +364,11 @@ export async function handleTextReply(ctx, text) {
   // ── AUDITFIX callback (user accepted a weekly-audit recategorization) ──
   if (text.startsWith('AUDITFIX:')) {
     return await handleAuditFix(ctx, text);
+  }
+
+  // ── COSTCO … price-check commands ──
+  if (isCostcoCommand(text)) {
+    return await handleCostcoCommand(ctx, text);
   }
 
   // ── NEW MONTH wizard / DELETE pending (R5: probe the two independent
@@ -577,6 +591,7 @@ export async function handleTextReply(ctx, text) {
           await reportError('BOT-002', err, { flow: 'undo-split' });
         }
       }
+      await unwatchSplit(lastlog.costcoId, lastlog.splitId);
       await store.delete(`lastlog:${userId}`);
       console.log(`bot-core: UNDO split — ${lastlog.vendor} (${lastlog.entries.length} rows, ${failed} failed) by ${userId}`);
       if (failed > 0) {
@@ -885,6 +900,9 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
   const extraction = await extractReceiptBatch(base64, mediaType);
   const tExtract = Date.now() - t0;
   trail(`extracted ${extraction?.transactions?.length ?? 0} tx`);
+
+  // COSTCO ADD: this photo is for price checks only and must not be logged.
+  if (await isCostcoAddMode(ctx)) return await handleCostcoAddReceipt(ctx, extraction);
 
   if (!extraction.ok || extraction.transactions.length === 0) {
     await store.setJSON(`pending:${baseReceiptId}`, {
@@ -1258,6 +1276,8 @@ async function handleSplitFlow(ctx, { data, year, month, conversionInfo, baseRec
     autoItems,
     items: toAsk,
     currentIndex: 0,
+    // Unit prices and item numbers for the Costco price check; null otherwise.
+    costco: costcoReceiptFrom(data),
     receivedAt: new Date().toISOString(),
   };
 
@@ -1697,8 +1717,13 @@ async function finalizeSplit(ctx, key, state) {
     }
   }
 
+  const watch = await watchLoggedReceipt(ctx, {
+    receipt: state.costco, driveFileId: state.driveFileId, splitId, entries, allItems,
+  });
+
   await store.setJSON(`lastlog:${userId}`, {
     split: true,
+    costcoId: watch?.id || null,
     entries,
     vendor: state.vendor,
     amount: Math.round(Object.values(groups).reduce((s, a) => s + a, 0) * 100) / 100,
@@ -1729,6 +1754,7 @@ async function finalizeSplit(ctx, key, state) {
     }),
     '',
     `View Sheet: ${sheetUrl(sheetId)}`,
+    ...(watch ? ['', watch.line] : []),
     '',
     'UNDO to reverse the whole split',
   ];
@@ -1919,6 +1945,7 @@ async function handleSplitFixCategory(ctx, text) {
   // correction starts from the new amounts.
   log.amount = Math.round(log.entries.reduce((s, e) => s + e.amount, 0) * 100) / 100;
   await store.setJSON(`lastlog:${userId}`, log);
+  await followSplitFix(log.costcoId, { splitId, entries: log.entries, item });
   console.log(`bot-core: split-fix ${item.name} ${from}→${toCategory} ($${amt}) for ${userId}`);
 
   const lines = [
@@ -2281,6 +2308,11 @@ function buildGuideMessage() {
     'AFTER LOGGING',
     '• UNDO — reverse last entry (10 min)',
     '• ATTACH — add receipt photo to last entry',
+    '',
+    'COSTCO PRICE DROPS',
+    '• COSTCO — items being watched',
+    '• COSTCO ADD — watch past receipts without logging them',
+    '• COSTCO HELP — everything else',
     '',
     'QUERIES',
     '• ? budget — all categories',

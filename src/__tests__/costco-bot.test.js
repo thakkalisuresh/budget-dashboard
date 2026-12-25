@@ -1,0 +1,315 @@
+// Costco price checks end to end: receipt photo → YES → saved items → scheduled
+// check → Telegram alert → button. Real bot, store and rules; only Google,
+// Telegram, the AI reader and Costco's page are faked.
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
+import { Buffer } from 'node:buffer';
+import { createFakeDb } from './helpers/fake-firestore.js';
+import { savingsPage } from './helpers/costco-page.js';
+
+vi.useFakeTimers({ toFake: ['Date'] });
+afterAll(() => { vi.useRealTimers(); });
+for (const [k, v] of Object.entries({
+  TELEGRAM_BOT_TOKEN: 't', GEMINI_API_KEY: 'g', ANTHROPIC_API_KEY: 'a', VITE_TEMPLATE_SHEET_ID: 'tpl', ALLOWED_EMAILS: 'me@x.com',
+})) vi.stubEnv(k, v);
+
+const h = vi.hoisted(() => ({ db: null, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [] }));
+
+const store = {
+  data: new Map(),
+  async get(k) { return structuredClone(this.data.get(k) ?? null); },
+  async setJSON(k, v) { this.data.set(k, structuredClone(v)); },
+  async delete(k) { this.data.delete(k); },
+  async list({ prefix }) { return { blobs: [...this.data.keys()].filter(k => k.startsWith(prefix)).map(key => ({ key })) }; },
+  async incrementIfBelow() { return { allowed: true, count: 1 }; },
+};
+
+vi.mock('../../functions/lib/firestore.mjs', () => ({ getDb: () => h.db }));
+vi.mock('../../functions/lib/_error-log.mjs', () => ({ reportError: async (code, e) => { h.errors.push([code, e.message]); } }));
+vi.mock('../../functions/lib/_extraction.mjs', async (orig) => ({ ...(await orig()), extractReceiptBatch: async () => h.extraction }));
+vi.mock('../../functions/lib/_telegram.mjs', async (orig) => ({
+  ...(await orig()),
+  sendMessage: async (chatId, text, markup) => { h.sent.push({ chatId, text, markup }); return { ok: h.ok, status: h.ok ? 200 : 400 }; },
+}));
+vi.mock('../../functions/lib/_drive.mjs', () => ({
+  uploadReceiptImage: async () => ({ fileId: 'photo' }), moveFile: async () => ({}), buildFolderPath: async () => ({ folderId: 'f' }),
+  getAccessToken: async () => 't', copyFile: async () => ({}), shareWithEmails: async () => ({}),
+}));
+vi.mock('../../functions/lib/_item-llm.mjs', () => ({ categorizeItemsBatch: async ({ items }) => ({ results: items.map(() => null) }) }));
+vi.mock('../../functions/lib/_sheets.mjs', () => ({
+  getCurrentMonthSheetId: async () => 'sheet', getUserSettings: async () => ({ splitReceiptVendors: [{ name: 'Costco', patterns: ['costco'] }], llmCategorize: false }),
+  appendExpense: async () => { const uuid = `tx_${++h.n}`; h.rows.add(uuid); return { uuid }; },
+  deleteExpenseByUUID: async ({ uuid }) => { h.rows.delete(uuid); }, updateExpenseAmountByUUID: async () => ({}),
+  expenseRowExists: async ({ uuid }) => h.rows.has(uuid),
+  getRecentExpenses: async () => [], getItemMemory: async () => new Map(), appendItemMemory: async () => true,
+  mergeTransactionNotes: async () => true, memoryUserId: () => 'me@x.com', getTotals: async () => ({}),
+  writeSalaryAmount: async () => ({}), writeBudgetAmount: async () => ({}), addCategory: async () => ({}),
+  checkMonthExists: async () => true, getLatestMonthData: async () => ({}), createMonth: async () => ({}), addSmartRule: async () => 'added',
+}));
+
+const { handleMediaMessage, handleTextReply } = await import('../../functions/lib/_bot-core.mjs');
+const { runCostcoCheck, fetchSavings } = await import('../../functions/lib/_costco-check.mjs');
+const { parseSavingsPage } = await import('../../functions/lib/_costco.mjs');
+
+const USER = '42';
+let replies;
+const ctx = (userId = USER) => ({ store, userId, chatId: Number(userId), channel: 'telegram', send: async (text, kb) => { replies.push({ text, kb }); } });
+const say = (text, userId) => handleTextReply(ctx(userId), text);
+const last = () => replies[replies.length - 1].text;
+const at = (day) => vi.setSystemTime(new Date(`${day}T17:00:00Z`));
+
+const RECEIPT = {
+  store_name: 'COSTCO WHOLESALE', purchase_date: '2026-12-10', total_amount: 52.95, tax_amount: 0, currency: 'USD',
+  payment_method: null, reward_category: 'Grocery', is_transfer: false, warehouse: 'Kirkland #8',
+  items: [
+    { name: 'ORG MILK', code: '1000001', amount: 14.99, item_category: 'Grocery', quantity: 1 },
+    { name: 'CHICKEN <BIG>', code: '1000002', amount: 37.96, item_category: 'Grocery', quantity: 4 },
+  ],
+  discounts: [],
+};
+const photo = async (over = {}, userId) => {
+  h.extraction = { ok: true, transactions: [{ ...structuredClone(RECEIPT), ...over }] };
+  await handleMediaMessage(ctx(userId), 'aGk=', 'image/jpeg');
+};
+const log = async (over, userId) => { await photo(over, userId); await say('YES', userId); };
+const receipts = () => [...h.db.docs.values()].filter(d => d.items);
+
+const page = (milk = { price: '9.99', off: '5' }, valid = '12/21/26 - 1/18/27') => savingsPage({
+  valid, products: [{ name: 'Milk', code: '1000001', ...milk }],
+});
+const check = (html = page(), opts = {}) => runCostcoCheck({ fetchSale: async (today) => parseSavingsPage(html, today), ...opts });
+
+beforeEach(async () => {
+  Object.assign(h, { db: createFakeDb(), extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [] });
+  store.data.clear();
+  replies = [];
+  at('2026-12-10');
+  await say('COSTCO ALERTS ON');
+});
+
+describe('saving a receipt', () => {
+  it('watches the items once the receipt is logged', async () => {
+    await photo();
+    expect(receipts()).toEqual([]);
+    await say('YES');
+    expect(last()).toContain('👀 Watching 2 items for price drops until Jan 9.');
+    expect(receipts()[0]).toMatchObject({
+      status: 'active', userId: USER, chatId: '42', purchaseDate: '2026-12-10', expiresOn: '2027-01-09', warehouse: 'Kirkland #8',
+      items: [{ code: '1000001', category: 'Grocery' }, { code: '1000002', lines: [{ qty: 4, each: 9.49, gross: 9.49 }] }],
+    });
+    expect(h.errors).toEqual([]);
+  });
+  it('saves once when YES is tapped twice at the same moment', async () => {
+    await photo();
+    await Promise.all([say('YES'), say('YES')]);
+    expect(receipts()).toHaveLength(1);
+  });
+  it('still logs the expense when price checks cannot be saved', async () => {
+    h.db.state.failTransactions = true;
+    await log();
+    expect(last()).toContain('✅ Logged COSTCO');
+    expect(last()).toContain('CST-002');
+  });
+  it('ignores other shops and Costco Gas', async () => {
+    await log({ store_name: 'Safeway' });
+    await log({ store_name: 'Costco Gas' });
+    expect(receipts()).toEqual([]);
+  });
+  it('asks for a date it could not read, then watches from it', async () => {
+    await log({ purchase_date: null });
+    expect(last()).toContain('COSTCO DATE');
+    at('2026-12-24');
+    expect((await check()).drops).toBe(0);
+    await say('COSTCO DATE 12/9');
+    expect(last()).toContain('until Jan 8');
+    expect((await check()).sent).toBe(1);
+  });
+});
+
+describe('the scheduled check', () => {
+  beforeEach(async () => { await log(); at('2026-12-24'); });
+
+  it('sends one alert, with buttons, and does not repeat it', async () => {
+    expect(await check()).toMatchObject({ drops: 1, sent: 1 });
+    const [m] = h.sent;
+    expect(m.chatId).toBe('42');
+    expect(m.text).toContain('Paid $14.99, now $9.99. Get back about <b>$5.00</b>');
+    expect(m.text).toContain('Ask by Jan 9 · bought Dec 10 at Kirkland #8');
+    for (const b of m.markup.flat()) expect(Buffer.byteLength(b.callback_data)).toBeLessThanOrEqual(64);
+    at('2026-12-28');
+    expect((await check()).sent).toBe(0);
+  });
+  it('stays quiet when nothing dropped', async () => {
+    expect(await check(savingsPage({ valid: '12/21/26 - 1/18/27', products: [{ name: 'X', code: '7777777', off: '2' }] }))).toMatchObject({ drops: 0, sent: 0 });
+  });
+  it('speaks up again for a better price', async () => {
+    await check();
+    expect((await check(page({ price: '7.99', off: '7' }))).sent).toBe(1);
+    expect(h.sent[1].text).toContain('$7.00');
+  });
+  it('gives one last call within 3 days of the deadline', async () => {
+    await check();
+    at('2027-01-07');
+    expect((await check()).sent).toBe(1);
+    expect(h.sent[1].text).toContain('last call');
+    at('2027-01-08');
+    expect((await check()).sent).toBe(0);
+  });
+  it('tries again when Telegram refuses the message', async () => {
+    h.ok = false;
+    expect((await check()).sent).toBe(0);
+    expect(h.errors[0][0]).toBe('CST-003');
+    h.ok = true;
+    expect((await check()).sent).toBe(1);
+  });
+  it('sends nothing until alerts are turned on, then sends what it held back', async () => {
+    await say('COSTCO ALERTS OFF');
+    expect(await check()).toMatchObject({ drops: 1, sent: 0, muted: true });
+    await say('COSTCO ALERTS ON');
+    expect((await check()).sent).toBe(1);
+  });
+  it('does not alert on an expense that was deleted elsewhere', async () => {
+    h.rows.clear();
+    expect((await check()).drops).toBe(0);
+  });
+  it('reports an unreadable page instead of claiming no drops, and still compares receipts', async () => {
+    await log({ purchase_date: '2026-12-20', total_amount: 12.99, items: [{ name: 'ORG MILK', code: '1000001', amount: 12.99, item_category: 'Grocery' }] });
+    const r = await runCostcoCheck({ fetchSale: async () => { throw new Error('HTTP 403'); } });
+    expect(r).toMatchObject({ pageError: 'HTTP 403', sent: 1 });
+    expect(h.errors).toEqual([['CST-001', 'HTTP 403']]);
+    expect(h.sent[0].text).toContain('Seen on your Dec 20 receipt');
+  });
+  it('escapes product names', async () => {
+    await check(savingsPage({ valid: '12/21/26 - 1/18/27', products: [{ name: 'C', code: '1000002', off: '2' }] }));
+    expect(h.sent[0].text).toContain('CHICKEN &lt;BIG&gt;');
+    expect(h.sent[0].text).toContain('× 4');
+  });
+});
+
+describe('fetchSavings', () => {
+  const get = (html) => async () => ({ buffer: Buffer.from(html) });
+  it('rejects a page it cannot trust', async () => {
+    await expect(fetchSavings('2026-12-24', { get: get('<p>Access denied</p>') })).rejects.toThrow('no sale dates');
+    await expect(fetchSavings('2026-12-24', { get: get(page()) })).rejects.toThrow('only 1 priced items');
+  });
+  it('accepts the gap between two sales', async () => {
+    expect((await fetchSavings('2027-01-20', { get: get(page()) })).current).toBe(false);
+  });
+});
+
+describe('buttons', () => {
+  let yes, no;
+  beforeEach(async () => {
+    await log(); at('2026-12-24'); await check();
+    [yes, no] = h.sent[0].markup[0].map(b => b.callback_data);
+  });
+  it('claimed: quiet, unless it drops further', async () => {
+    await say(yes);
+    await say(yes);
+    expect(last()).toContain('claimed ($5.00)');
+    expect((await check()).sent).toBe(0);
+    expect((await check(page({ price: '8.99', off: '6' }))).sent).toBe(1);
+    expect(h.sent[1].text).toContain('Paid $9.99, now $8.99');
+  });
+  it('not a match: never again', async () => {
+    await say(no);
+    expect((await check(page({ price: '5.99', off: '9' }))).sent).toBe(0);
+  });
+  it("cannot change someone else's receipt", async () => {
+    await say(no, '99');
+    expect(last()).toContain('not watching');
+    expect(receipts()[0].alerts['1000001'].status).toBe('open');
+  });
+});
+
+describe('undo and corrections', () => {
+  it('stops watching on UNDO, and starts again if the receipt is re-sent', async () => {
+    await log();
+    await say('UNDO');
+    expect(receipts()[0].status).toBe('void');
+    await log();
+    expect(receipts()).toHaveLength(1);
+    expect(receipts()[0]).toMatchObject({ status: 'active', rows: [{ uuid: 'tx_2' }] });
+  });
+  it('keeps watching when only the accidental second copy is undone', async () => {
+    await log();
+    await log();
+    expect(last()).toContain('Already watching');
+    await say('UNDO');
+    expect(receipts()[0]).toMatchObject({ status: 'active', rows: [{ uuid: 'tx_1' }] });
+  });
+  it('follows an item moved with "Fix a category"', async () => {
+    await log();
+    const { splitId } = store.data.get(`lastlog:${USER}`);
+    await say(`SPLITFIXCAT:${splitId}:0:Health`);
+    expect(receipts()[0].items[0].category).toBe('Health');
+    at('2026-12-24');
+    expect((await check()).sent).toBe(1);
+  });
+});
+
+describe('COSTCO commands', () => {
+  it('ADD saves without logging, even if the receipt was sent before', async () => {
+    await say('COSTCO ADD');
+    await photo();
+    await photo();
+    expect(last()).toContain('Already watching 2 items');
+    expect(last()).toContain('Not logged as an expense');
+    expect(h.rows.size).toBe(0);
+    await say('COSTCO DONE');
+    await photo();
+    expect(last()).toContain('split summary');
+    at('2026-12-24');
+    expect((await check()).sent).toBe(1);
+  });
+  it('ADD turns itself off', async () => {
+    await say('COSTCO ADD');
+    vi.setSystemTime(new Date('2026-12-10T17:11:00Z'));
+    await photo();
+    expect(last()).toContain('split summary');
+  });
+  it('ADD explains receipts it cannot use', async () => {
+    await say('COSTCO ADD');
+    await photo({ purchase_date: '2026-10-01' });
+    expect(last()).toContain('more than 30 days ago');
+    await photo({ store_name: 'Safeway' });
+    expect(last()).toContain("couldn't read Costco items");
+    expect(receipts()).toEqual([]);
+  });
+  it('lists, fixes and removes items by number', async () => {
+    await log();
+    await say('COSTCO');
+    expect(last()).toContain('1. ORG MILK · $14.99 · 1000001');
+    expect(last()).toContain('2. CHICKEN &lt;BIG&gt; · $9.49 × 4 · 1000002');
+    await say('COSTCO FIX 1 price 16.98');
+    await say('COSTCO FIX 1 number 1000009');
+    await say('COSTCO FIX #1 qty 2');
+    expect(last()).toContain('$8.49 × 2 · 1000009');
+    await say('COSTCO FIX 1 number 1000002');
+    expect(last()).toContain('already on this receipt');
+    await say('COSTCO REMOVE 2');
+    expect(receipts()[0].items.map(i => i.code)).toEqual(['1000009']);
+    await say('COSTCO REMOVE 7');
+    expect(last()).toContain("don't have that number");
+  });
+  it('a corrected price makes a doubtful item count again', async () => {
+    await log({ discounts: [{ applies_to_code: null, amount: 1 }], total_amount: 51.95 });
+    expect(last()).toContain('2 need checking');
+    at('2026-12-24');
+    expect((await check()).drops).toBe(0);
+    await say('COSTCO');
+    await say('COSTCO FIX 1 price 13.99');
+    expect((await check()).sent).toBe(1);
+  });
+  it('CHECK reports without sending or recording', async () => {
+    await log();
+    at('2026-12-24');
+    const r = await check(page(), { dryRun: true });
+    expect(r).toMatchObject({ drops: 1, sent: 0 });
+    expect(receipts()[0].alerts).toEqual({});
+    expect(h.sent).toEqual([]);
+  });
+  it('leaves ordinary Costco messages alone', async () => {
+    await say('Costco 45.23 Grocery');
+    expect(last()).toContain('Store: Costco');
+  });
+});

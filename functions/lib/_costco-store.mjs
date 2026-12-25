@@ -1,0 +1,119 @@
+/**
+ * Firestore storage for Costco price checks.
+ *
+ * One document per receipt in `costco_receipts`, id = receiptId() (a hash of
+ * date + total + item numbers), so confirming or photographing the same receipt
+ * twice lands on the same document. Every change is a transaction, because the
+ * bot and the scheduled check can touch the same receipt at once.
+ *
+ * Clients can't read this: firestore.rules denies everything by default.
+ */
+import { getDb } from './firestore.mjs';
+import { addDays, receiptId, WINDOW_DAYS } from './_costco.mjs';
+
+export const RECEIPTS = 'costco_receipts';
+const CONFIG = 'config';
+const CONFIG_DOC = 'costco';
+
+const ref = (id) => getDb().collection(RECEIPTS).doc(id);
+
+/** Read-modify-write one receipt. `fn` returns the new doc, or null to leave it. */
+async function mutate(id, fn) {
+  const r = ref(id);
+  return getDb().runTransaction(async (tx) => {
+    const snap = await tx.get(r);
+    const next = fn(snap.exists ? snap.data() : null);
+    if (!next) return null;
+    tx.set(r, next);
+    return next;
+  });
+}
+
+/**
+ * Save a receipt, or join it to the copy already being watched.
+ *
+ * `rows` are the expense rows it was logged as. A receipt logged twice keeps
+ * both sets, so undoing one copy doesn't stop the watch. A receipt whose rows
+ * were all undone starts again from scratch.
+ *
+ * @returns { id, existed, doc }
+ */
+export async function saveReceipt({ rows = [], manual = false, ...receipt }, { today }) {
+  const id = receiptId(receipt);
+  let existed = false;
+  const doc = await mutate(id, (cur) => {
+    existed = cur?.status === 'active';
+    if (existed) {
+      return { ...cur, manual: cur.manual || manual, rows: [...cur.rows, ...rows] };
+    }
+    return {
+      ...receipt, id, manual, rows,
+      status: 'active',
+      // An undated receipt is kept for 30 days from now, waiting for its date.
+      expiresOn: addDays(receipt.purchaseDate || today, WINDOW_DAYS),
+      alerts: {},
+      savedAt: new Date().toISOString(),
+    };
+  });
+  return { id, existed, doc };
+}
+
+/** Every receipt still inside its window, for the whole household. */
+export async function listActiveReceipts(today) {
+  const snap = await getDb().collection(RECEIPTS).where('expiresOn', '>=', today).get();
+  return snap.docs.map(d => d.data())
+    .filter(d => d.status === 'active')
+    .sort((a, b) => (a.purchaseDate || '').localeCompare(b.purchaseDate || '') || a.id.localeCompare(b.id));
+}
+
+/** UNDO: forget the rows from one logging; stop watching when none are left. */
+export function removeSplit(id, splitId) {
+  return mutate(id, (cur) => {
+    if (!cur) return null;
+    const rows = cur.rows.filter(r => r.splitId !== splitId);
+    return { ...cur, rows, status: rows.length || cur.manual ? cur.status : 'void' };
+  });
+}
+
+/** "Fix a category" can move an item to a different row. Follow it there. */
+export function syncSplit(id, { splitId, entries, code, category }) {
+  return mutate(id, (cur) => cur && {
+    ...cur,
+    rows: [
+      ...cur.rows.filter(r => r.splitId !== splitId),
+      ...entries.map(e => ({ splitId, category: e.category, uuid: e.uuid, sheetId: e.sheetId })),
+    ],
+    items: cur.items.map(i => (i.code === code ? { ...i, category } : i)),
+  });
+}
+
+/** Change one of the user's own receipts. `fn(doc)` returns the new doc or null. */
+export function editReceipt(id, userId, fn) {
+  return mutate(id, (cur) => (cur && cur.status === 'active' && cur.userId === userId ? fn(cur) : null));
+}
+
+/** Record alerts that Telegram accepted. `updates` is { code: alert }. */
+export function recordAlerts(id, updates) {
+  return mutate(id, (cur) => {
+    if (!cur) return null;
+    const alerts = { ...cur.alerts };
+    for (const [code, a] of Object.entries(updates)) {
+      // A tap that landed while the message was going out wins.
+      if (alerts[code]?.status === 'dismissed') continue;
+      alerts[code] = a;
+    }
+    return { ...cur, alerts };
+  });
+}
+
+/* ── On/off switch ───────────────────────────────────────────────────────── */
+
+/** Alerts stay off until someone turns them on, so the first deploy is silent. */
+export async function alertsEnabled() {
+  const snap = await getDb().collection(CONFIG).doc(CONFIG_DOC).get();
+  return snap.exists && snap.data()?.alertsOn === true;
+}
+
+export async function setAlertsEnabled(on) {
+  await getDb().collection(CONFIG).doc(CONFIG_DOC).set({ alertsOn: Boolean(on) }, { merge: true });
+}

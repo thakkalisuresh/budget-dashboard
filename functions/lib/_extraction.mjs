@@ -66,7 +66,7 @@ function buildUserPrompt(today = todayISO()) {
 
 Return EXACTLY this JSON structure:
 
-{"store_name":"Store Name","purchase_date":"YYYY-MM-DD","total_amount":45.23,"tax_amount":3.50,"currency":"USD","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567"}],"discounts":[{"applies_to_code":"1234567","amount":4.00}],"reward_category":"Grocery","is_transfer":false,"payment_method":"Chase Sapphire Reserve"}
+{"store_name":"Store Name","purchase_date":"YYYY-MM-DD","total_amount":45.23,"tax_amount":3.50,"currency":"USD","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567","quantity":1,"sold_by_weight":false}],"discounts":[{"applies_to_code":"1234567","amount":4.00}],"reward_category":"Grocery","is_transfer":false,"payment_method":"Chase Sapphire Reserve","warehouse":null}
 
 Rules:
 - store_name: The merchant/vendor name (for transfers, use the recipient name)
@@ -78,10 +78,13 @@ ${dateRules(today)}
 - items: Array of line items, each {name, amount, item_category, code}. amount is a POSITIVE price. Empty array [] for non-receipt images
 - item_category (per line item): your best guess of which budget category that single item belongs to, exactly one of: ${CATEGORIES.join(', ')}. Use it for receipts that mix categories (e.g. a Costco run with groceries + clothing + electronics). If you cannot tell for an item (e.g. ambiguous clothing/electronics), use null and the user will be asked.
 - code (per line item): the item/article number printed next to that line, as a string (Costco prints a 6-7 digit article number). Use null if the line has no number.
+- quantity (per line item): how many units the line covers. Costco prints a multi-buy as a line like "3 @ 4.99" just above the item: quantity is 3 and amount is still the line TOTAL (14.97). Use 1 when no quantity is printed.
+- sold_by_weight (per line item): true if the price depends on weight (a printed weight or per-pound price, or fresh meat, seafood or deli cut to weight), else false.
 - discounts: Array of coupon / instant-savings / manufacturer-discount lines, each {applies_to_code, amount}. On a Costco instant-savings line like "0000385751 / 1860911  -4.00", applies_to_code is the article number AFTER the "/" (here "1860911") — the item it reduces — and amount is the POSITIVE dollars saved (4.00). Put every discount here; NEVER list a discount as an item and NEVER give an item a negative amount. Empty array [] if there are no discounts.
 - reward_category: MUST be exactly one of: ${CATEGORIES.join(', ')}. Pick the closest match. Use "Misc" if none fit. For transfers (is_transfer=true), set to null (user will pick).
 - is_transfer: true if this is a peer-to-peer payment, money transfer, or sending money (Zelle, Venmo, PayPal P2P, bank transfer, "sent to" someone). false for purchases at merchants.
 - payment_method: The card or account name if visible. On Apple Pay / Google Pay / Samsung Pay wallet screenshots the card name appears prominently near the top (e.g. "Sapphire Reserve", "Blue Cash Preferred") — extract it exactly as shown. Use null if no card is visible.
+- warehouse: For a Costco receipt, the warehouse name and number printed at the top (e.g. "Kirkland #8"). null for anything else.
 
 If the image is completely unreadable, return:
 {"store_name":null,"purchase_date":null,"total_amount":null,"tax_amount":null,"currency":"USD","items":[],"reward_category":null,"is_transfer":false,"payment_method":null}
@@ -241,6 +244,9 @@ export function sanitizeExtraction(data) {
   if (typeof result.payment_method === 'string') {
     result.payment_method = safeString(result.payment_method);
   }
+  if (result.warehouse !== undefined) {
+    result.warehouse = typeof result.warehouse === 'string' ? safeString(result.warehouse) : null;
+  }
   if (typeof result.reward_category === 'string') {
     // Not 'Misc': that would be indistinguishable from a real Misc answer and
     // could corroborate Groq's own Misc. null is what transfers already yield.
@@ -271,6 +277,14 @@ export function sanitizeExtraction(data) {
         const codeStr = String(item.code).trim();
         out.code = codeStr ? safeString(codeStr) : null;
       }
+      // Units on the line and whether it was priced by weight, for the Costco
+      // price check. Dropped when unusable: a missing quantity means one.
+      if (item.quantity !== undefined) {
+        const q = Number(item.quantity);
+        if (item.quantity !== null && Number.isFinite(q) && q > 0) out.quantity = q;
+        else delete out.quantity;
+      }
+      if (item.sold_by_weight !== undefined) out.sold_by_weight = item.sold_by_weight === true;
       return out;
     });
   }
@@ -554,7 +568,7 @@ function buildBatchUserPrompt(today = todayISO()) {
 
 Return EXACTLY this JSON structure — always a "transactions" array, even for a single transaction:
 
-{"transactions":[{"store_name":"Store Name","purchase_date":"YYYY-MM-DD","total_amount":45.23,"tax_amount":null,"currency":"USD","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567"}],"discounts":[{"applies_to_code":"1234567","amount":4.00}],"reward_category":"Grocery","is_transfer":false,"payment_method":"Chase Sapphire Reserve"}]}
+{"transactions":[{"store_name":"Store Name","purchase_date":"YYYY-MM-DD","total_amount":45.23,"tax_amount":null,"currency":"USD","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567","quantity":1,"sold_by_weight":false}],"discounts":[{"applies_to_code":"1234567","amount":4.00}],"reward_category":"Grocery","is_transfer":false,"payment_method":"Chase Sapphire Reserve","warehouse":null}]}
 
 Rules for each transaction object in the array:
 - store_name: The merchant/vendor name (for transfers, use the recipient name)
@@ -566,10 +580,13 @@ ${dateRules(today)}
 - items: Array of line items, each {name, amount, item_category, code}. amount is a POSITIVE price. Use [] unless this is a physical receipt with itemized lines
 - item_category (per line item): best guess of the budget category for that single item, exactly one of: ${CATEGORIES.join(', ')}, or null if ambiguous (e.g. clothing/electronics). Used to split mixed receipts.
 - code (per line item): the item/article number printed next to that line, as a string (Costco prints a 6-7 digit article number), or null if none.
+- quantity (per line item): how many units the line covers. Costco prints a multi-buy as a line like "3 @ 4.99" just above the item: quantity is 3 and amount is still the line TOTAL (14.97). Use 1 when no quantity is printed.
+- sold_by_weight (per line item): true if the price depends on weight (a printed weight or per-pound price, or fresh meat, seafood or deli cut to weight), else false.
 - discounts: Array of coupon / instant-savings / manufacturer-discount lines, each {applies_to_code, amount}. On a Costco instant-savings line like "0000385751 / 1860911  -4.00", applies_to_code is the article number AFTER the "/" ("1860911") and amount is the POSITIVE dollars saved (4.00). Put every discount here; NEVER list a discount as an item and NEVER give an item a negative amount. Empty array [] if none.
 - reward_category: MUST be exactly one of: ${CATEGORIES.join(', ')}. Pick the closest match. Use "Misc" if none fit. For transfers (is_transfer=true), set to null.
 - is_transfer: true if this is a peer-to-peer payment (Zelle, Venmo, PayPal P2P, bank transfer "sent to" someone). false for merchant purchases.
 - payment_method: Card or account name if visible, else null
+- warehouse: For a Costco receipt, the warehouse name and number printed at the top (e.g. "Kirkland #8"). null for anything else.
 
 If the image is completely unreadable or contains no transactions, return: {"transactions":[]}
 

@@ -297,6 +297,7 @@ themselves are default-deny so no client can read these collections directly:
 
 - `push_subscriptions` — one doc per email (`subscription`, `preferredHour`, `timezoneOffset`).
 - `bot_state` — bot working state via `functions/lib/bot-store.mjs`, a Firestore adapter that mirrors the old Netlify Blobs API (`get`/`setJSON`/`delete`/`list`) so the ported bot code runs unchanged.
+- `costco_receipts` — Costco receipts from the last 30 days, one document per receipt (id = hash of date + total + item numbers), with the items, the expense rows they were logged as, and any price-drop alerts. Written by the bot (`_costco-bot.mjs`), read by `costcoPriceWatch` (Mon & Thu 08:00 PT). `config/costco.alertsOn` is the on/off switch; it is off until someone sends `COSTCO ALERTS ON`.
 - `mcp_rate_limit` — fixed-window counters per API-key hash for the MCP server.
 
 ### MCP server

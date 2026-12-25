@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] — Costco price drops
+
+### New feature: price-drop alerts for Costco receipts
+
+- **Items are saved when a Costco receipt is logged** (`_costco-bot.mjs`, `_costco-store.mjs`) — item number, quantity, unit price after instant savings, date and warehouse go to a new Firestore collection, `costco_receipts`, one document per receipt. The id is a hash of the receipt, so a double YES or a second photo can't save it twice. UNDO and "Fix a category" keep it in step.
+- **Scheduled check** (`costco-watch.mjs`, Monday and Thursday 08:00 Pacific) — compares receipts from the last 30 days with Costco's US savings page and with the household's later receipts, and sends one Telegram message with the money back, the claim-by date, and "I claimed it" / "Not a match" buttons. Silent when there is nothing to claim, with one last call within 3 days of a deadline.
+- **Alerts start off.** After deploying, send `COSTCO CHECK` to confirm Costco's page can be read from Cloud Functions, then `COSTCO ALERTS ON`.
+- **New commands** — `COSTCO`, `COSTCO ADD` (save past receipts without logging them), `COSTCO FIX`, `REMOVE`, `DATE`, `CHECK`, `ALERTS ON/OFF`, `HELP`.
+- **Receipt extraction** also returns `quantity` and `sold_by_weight` per item, and `warehouse`.
+- **New error codes** CST-001 to CST-003.
+
+### Notes
+
+- Not covered: products the page lists as "Item numbers vary", local markdowns, and receipts scanned in the web app.
+- Adds a seventh Cloud Scheduler job. No new secrets.
+
 ## [2026-10-26] — Split a charge across months
 
 ### New feature: installment splits
