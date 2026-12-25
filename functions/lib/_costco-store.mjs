@@ -99,6 +99,20 @@ export async function syncSplit({ splitId, entries, code, category }, today) {
   });
 }
 
+/**
+ * Editing a logged expense replaces its row. Follow it to the new one.
+ * `purchaseDate` is set only when the edit changed the date.
+ */
+export async function moveRow({ from, to, purchaseDate = null }, today) {
+  const id = await idForSplit(from.uuid, today);
+  return id && mutate(id, (cur) => cur && {
+    ...cur,
+    ...(purchaseDate ? { purchaseDate, dateAssumed: false, expiresOn: addDays(purchaseDate, WINDOW_DAYS) } : {}),
+    rows: cur.rows.map(r => (r.uuid === from.uuid ? { ...to, splitId: to.uuid } : r)),
+    items: cur.items.map(i => (i.category === from.category ? { ...i, category: to.category } : i)),
+  });
+}
+
 /** Change one of the user's own receipts. `fn(doc)` returns the new doc or null. */
 export function editReceipt(id, userId, fn) {
   return mutate(id, (cur) => (cur && cur.status === 'active' && cur.userId === userId ? fn(cur) : null));
@@ -122,7 +136,6 @@ export function recordAlerts(id, updates) {
 
 /* ── On/off switch ───────────────────────────────────────────────────────── */
 
-/** Alerts stay off until someone turns them on, so the first deploy is silent. */
 export async function alertsEnabled() {
   const snap = await getDb().collection(CONFIG).doc(CONFIG_DOC).get();
   // On unless someone sent COSTCO ALERTS OFF.
