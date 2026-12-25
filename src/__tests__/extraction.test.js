@@ -6,7 +6,7 @@ vi.stubEnv('ANTHROPIC_API_KEY', 'test-anthropic-key');
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
-const { sanitizeExtraction, extractReceipt, CATEGORIES, normalizePurchaseDate, repairPurchaseYear } = await import('../../functions/lib/_extraction.mjs');
+const { sanitizeExtraction, extractReceipt, extractTransactionText, CATEGORIES, normalizePurchaseDate, repairPurchaseYear } = await import('../../functions/lib/_extraction.mjs');
 
 /* ── Response helpers ── */
 
@@ -142,6 +142,13 @@ describe('sanitizeExtraction', () => {
     ]);
   });
 
+  it('keeps only usable multi_buys', () => {
+    const r = sanitizeExtraction({ reward_category: 'Misc', multi_buys: [{ quantity: '2', unit_price: 5.29 }, { quantity: 0, unit_price: 1 }, null, { quantity: 2 }] });
+    expect(r.multi_buys).toEqual([{ quantity: 2, unit_price: 5.29 }]);
+    expect(sanitizeExtraction({ multi_buys: null }).multi_buys).toEqual([]);
+    expect(sanitizeExtraction({}).multi_buys).toBeUndefined();
+  });
+
   it('coerces a non-array discounts field to an empty array', () => {
     expect(sanitizeExtraction({ discounts: null, reward_category: 'Misc' }).discounts).toEqual([]);
   });
@@ -185,41 +192,38 @@ describe('extractReceipt', () => {
     reward_category: 'Misc',
   });
 
-  it('returns extracted data on first try (gemini-2.5-flash)', async () => {
+  it('returns extracted data on first try (gemini-3.8-flash)', async () => {
     mockFetch.mockResolvedValueOnce(geminiResponse(validJson));
     const result = await extractReceipt('base64data', 'image/jpeg');
     expect(result.ok).toBe(true);
     expect(result.data.store_name).toBe('Target');
     expect(result.data.total_amount).toBe(67.89);
-    expect(result.model).toBe('gemini-2.5-flash');
+    expect(result.model).toBe('gemini-3.8-flash');
   });
 
-  it('retries gemini-2.5-flash up to 2 times then succeeds', async () => {
-    mockFetch
-      .mockResolvedValueOnce(errorResponse('overloaded', 529))
-      .mockResolvedValueOnce(errorResponse('overloaded', 529))
-      .mockResolvedValueOnce(geminiResponse(validJson));
-    const result = await extractReceipt('base64data', 'image/jpeg');
-    expect(result.ok).toBe(true);
-    expect(result.model).toBe('gemini-2.5-flash');
-    expect(mockFetch).toHaveBeenCalledTimes(3);
+  it('retries gemini-3.8-flash once, then falls back to 3.6 and 3.5-flash-lite', async () => {
+    const down = errorResponse('overloaded', 529);
+    for (const [failures, model] of [[1, 'gemini-3.8-flash'], [2, 'gemini-3.6-flash'], [3, 'gemini-3.5-flash-lite']]) {
+      mockFetch.mockReset();
+      for (let i = 0; i < failures; i++) mockFetch.mockResolvedValueOnce(down);
+      mockFetch.mockResolvedValueOnce(geminiResponse(validJson));
+      const result = await extractReceipt('base64data', 'image/jpeg');
+      expect(result.model).toBe(model);
+      expect(mockFetch).toHaveBeenCalledTimes(failures + 1);
+      expect(mockFetch.mock.lastCall[0]).toContain(`/${model}:`);
+    }
   });
 
-  it('falls back to gemini-2.5-pro after primary exhausts retries', async () => {
-    // 3 Flash attempts fail, then 2.5-pro succeeds
-    mockFetch
-      .mockResolvedValueOnce(errorResponse('overloaded', 529))
-      .mockResolvedValueOnce(errorResponse('overloaded', 529))
-      .mockResolvedValueOnce(errorResponse('overloaded', 529))
-      .mockResolvedValueOnce(geminiResponse(validJson));
-    const result = await extractReceipt('base64data', 'image/jpeg');
-    expect(result.ok).toBe(true);
-    expect(result.model).toBe('gemini-2.5-pro');
-    expect(mockFetch).toHaveBeenCalledTimes(4);
+  it('reads typed text with the fast model, never the slow ones', async () => {
+    mockFetch.mockResolvedValue(errorResponse('down', 500));
+    await extractTransactionText('coffee 5');
+    const gemini = mockFetch.mock.calls.map(c => String(c[0])).filter(u => u.includes('generativelanguage'));
+    expect(gemini.length).toBeGreaterThan(0);
+    expect(gemini.every(u => u.includes('/gemini-3.5-flash-lite:'))).toBe(true);
   });
 
   it('falls back to Claude sonnet when all Gemini models fail', async () => {
-    // 3 Flash retries + 2.5-pro = 4 fails, then Claude sonnet succeeds
+    // 3.8 twice + 3.6 + 3.5-flash-lite = 4 fails, then Claude sonnet succeeds
     mockFetch
       .mockResolvedValueOnce(errorResponse('fail', 500))
       .mockResolvedValueOnce(errorResponse('fail', 500))
@@ -252,7 +256,7 @@ describe('extractReceipt', () => {
     const result = await extractReceipt('base64data', 'image/jpeg');
     expect(result.ok).toBe(false);
     expect(result.error).toBe('illegible');
-    // 3 Flash retries + 2.5-pro + sonnet + haiku = 6 calls
+    // 3.8 twice + 3.6 + 3.5-flash-lite + sonnet + haiku = 6 calls
     expect(mockFetch).toHaveBeenCalledTimes(6);
   });
 

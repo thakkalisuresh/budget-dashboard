@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased] — Costco price drops
+
+### New feature: price-drop alerts for Costco receipts
+
+- **Items are saved when a Costco receipt is logged** (`_costco-bot.mjs`, `_costco-store.mjs`) — item number, quantity, unit price after instant savings, date and warehouse go to a new Firestore collection, `costco_receipts`, one document per receipt. The id is a hash of the receipt, so a double YES or a second photo can't save it twice. UNDO and "Fix a category" keep it in step. When the photo cuts off the date, it assumes the day it was logged and says so; `COSTCO DATE` corrects it.
+- **Scheduled check** (`costco-watch.mjs`, Monday and Thursday 08:00 Pacific) — compares receipts from the last 30 days with Costco's US savings page and with the household's later receipts, and sends one Telegram message with the money back, the claim-by date, and "I claimed it" / "Not a match" buttons. Silent when there is nothing to claim, with one last call within 3 days of a deadline.
+- **No commands needed.** Every Costco receipt approved in the bot is watched, however it is logged: split by category, as one expense, several receipts in one photo, or a photo attached later to a typed expense. Editing the expense keeps the watch; UNDO ends it.
+- **Alerts are on by default**; `COSTCO ALERTS OFF` stops them. After deploying, send `COSTCO CHECK` once to confirm Costco's page can be read from Cloud Functions.
+- **Each saved receipt says how long it is watched**: the last day to claim, the next check and the last check.
+- **New commands** — `COSTCO`, `COSTCO ADD` (save past receipts without logging them), `COSTCO FIX`, `REMOVE`, `DATE`, `CHECK`, `ALERTS ON/OFF`, `HELP`.
+- **Receipt extraction** also returns `sold_by_weight` per item, `warehouse`, and the receipt's "2 @ 13.99" lines as `multi_buys`. Code, not the AI, matches those to items by price: on 15 real receipts the AI credited 14 of 132 quantities to the wrong item.
+- **New error codes** CST-001 to CST-003.
+
+### Changed: receipt-reading models
+
+- Google retired `gemini-2.5-flash` and `gemini-2.5-pro` on 2026-12-01 and was answering the bot's requests with `gemini-3.5-flash-lite`. **Receipt photos and PDFs sent to the bot now use `gemini-3.8-flash`**, then `gemini-3.6-flash` and `gemini-3.5-flash-lite` as fallbacks. On 9 real Costco photos read twice, 3.8 got 146 of 146 items right against 143 before. Reads take about 10 seconds instead of 2.
+- Typed expenses and phone alerts (Gemini as Groq's backup) and the savings-rate check use `gemini-3.5-flash-lite` by name, which is what was already answering.
+
+### Notes
+
+- Not covered: products the page lists as "Item numbers vary", local markdowns, and receipts scanned in the web app.
+- Adds a seventh Cloud Scheduler job. No new secrets.
+
 ## [2026-10-26] — Split a charge across months
 
 ### New feature: installment splits

@@ -193,4 +193,7 @@ jobs:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           projectId: fundient-dashboard
+          # Same version as deploy-live. The default, `latest`, reached 16, which
+          # needs a newer Node than this job's 20.
+          firebaseToolsVersion: ^13
           expires: 7d

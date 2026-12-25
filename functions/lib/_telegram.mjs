@@ -370,6 +370,22 @@ export function kbSplitFix(splitId) {
 }
 
 /**
+ * "I claimed it" / "Not a match" for each Costco price drop in a message,
+ * numbered to match its text. The price (in cents) is part of the button, so a
+ * tap on an old message claims the price that message showed. callback_data:
+ * 6 + 16 + 1 + 8 + 1 + 7 = 39 bytes at most.
+ */
+export function kbCostcoDrops(drops) {
+  return drops.map(({ receiptId, code, price }, i) => {
+    const n = drops.length > 1 ? `${i + 1}. ` : '';
+    return [
+      { text: `${n}✅ I claimed it`, callback_data: `cpa:y:${receiptId}:${code}:${Math.round(price * 100)}` },
+      { text: `${n}Not a match`, callback_data: `cpa:n:${receiptId}:${code}:${Math.round(price * 100)}` },
+    ];
+  });
+}
+
+/**
  * List a split's line items as buttons so the user can pick the one that landed
  * in the wrong category. `items` is [{ label, idx }] where idx is the position
  * into the split's stored allItems. A ✅ Done row dismisses the picker.

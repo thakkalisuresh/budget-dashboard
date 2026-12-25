@@ -33,6 +33,7 @@ const DOMAIN_NAMES = {
   MCP:  'MCP server',
   WEB:  'Dashboard (frontend)',
   INV:  'Investments & rate-watch',
+  CST:  'Costco price checks',
 };
 
 const SEVERITY_NOTE = {
