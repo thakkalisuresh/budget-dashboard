@@ -44,9 +44,10 @@ import { txNoteKey } from './_transaction-notes.mjs';
 import { applyDiscounts } from './_receipt-discounts.mjs';
 import { runToolLoop } from './_agent.mjs';
 import {
-  costcoReceiptFrom, watchLoggedReceipt, unwatchSplit, followSplitFix, isCostcoAddMode,
+  costcoReceiptFrom, watchLoggedReceipt, watchWholeReceipt, followExpenseEdit, unwatchSplit, followSplitFix, isCostcoAddMode,
   handleCostcoAddReceipt, isCostcoSubcommand, isCostcoList, handleCostcoCommand, handleCostcoCallback,
 } from './_costco-bot.mjs';
+import { isCostcoPurchase } from './_costco.mjs';
 import { AMOUNT_PENDING_PREFIX, parseReplyAmount, listAmountPending, completeAmountPending } from './_amount-pending.mjs';
 
 const DAILY_LIMIT    = 50;
@@ -537,11 +538,13 @@ export async function handleTextReply(ctx, text) {
 
     await store.delete(key);
     console.log(`bot-core: receipt ${pending.id} confirmed — ${vendor} $${amount} → ${category}`);
+    // Last, once a second YES has nothing left to log.
+    const watchLine = await watchWholeReceipt(ctx, { data: extraction, driveFileId, category, uuid: result.uuid, sheetId });
 
     // Batch: if more transactions are queued, show the next one instead of the full summary.
     if (pending.batchTotal) {
       return await advanceBatch(ctx, pending,
-        `✅ ${pending.batchIndex}/${pending.batchTotal} logged: ${vendor} $${amount} → ${category}`);
+        `✅ ${pending.batchIndex}/${pending.batchTotal} logged: ${vendor} $${amount} → ${category}${watchLine ? `\n${watchLine}` : ''}`);
     }
 
     const hints = ['UNDO to reverse'];
@@ -567,6 +570,7 @@ export async function handleTextReply(ctx, text) {
       ...(pending.conversionInfo ? [`(Converted from ${pending.conversionInfo.originalCurrency} ${pending.conversionInfo.original} · rate ${pending.conversionInfo.rate.toFixed(4)})`] : []),
       ...(pending.driveShareLink ? [`View Receipt: ${pending.driveShareLink}`] : []),
       `View Sheet: ${sheetUrl(sheetId)}`,
+      ...(watchLine ? ['', watchLine] : []),
       '',
       hints.join(' · '),
     ].join('\n');
@@ -615,6 +619,7 @@ export async function handleTextReply(ctx, text) {
     }
 
     await store.delete(`lastlog:${userId}`);
+    if (isCostcoPurchase(lastlog.vendor)) await unwatchSplit(lastlog.uuid);
     console.log(`bot-core: UNDO — ${lastlog.vendor} $${lastlog.amount} removed by ${userId}`);
 
     return ctx.send(`Undone: ${lastlog.vendor} $${lastlog.amount} (${lastlog.category}) removed.`);
@@ -1097,11 +1102,6 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
 
   console.log(`bot-core: batch ${baseReceiptId} extracted for ${userId} — ${batchTotal} transactions`);
 
-  // Queued items are logged whole, so their line items never reach the watch.
-  if (transactions.some(costcoReceiptFrom)) {
-    await ctx.send("👀 I can't watch Costco prices when a photo has more than one receipt. To add them, send COSTCO ADD and then this photo again.");
-  }
-
   // R2: reuse the conversionInfo already computed + stored for item 0 instead of
   // re-running maybeConvertCurrency (which double-converted foreign currencies
   // and fired a redundant FX call).
@@ -1147,8 +1147,20 @@ export async function handleAttachMedia(ctx, base64, mediaType, attachState) {
   await store.delete(`awaiting_attach:${userId}`);
   console.log(`bot-core: ATTACH — receipt uploaded for ${vendor} $${amount} by ${userId}`);
 
+  // A typed Costco expense has no items to watch until its receipt arrives.
+  let watchLine = null;
+  if (attachState.uuid && isCostcoPurchase(vendor)) {
+    const extraction = await extractReceiptBatch(base64, mediaType).catch(() => null);
+    const receipts = (extraction?.transactions || []).filter(costcoReceiptFrom);
+    if (receipts.length === 1) {
+      watchLine = await watchWholeReceipt(ctx, {
+        data: receipts[0], driveFileId: driveResult.fileId, category, uuid: attachState.uuid, sheetId: attachState.sheetId,
+      });
+    }
+  }
+
   return ctx.send(
-    `Receipt attached!\n${vendor} · $${amount} (${category})\nView: ${driveResult.shareLink}`
+    `Receipt attached!\n${vendor} · $${amount} (${category})\nView: ${driveResult.shareLink}${watchLine ? `\n\n${watchLine}` : ''}`
   );
 }
 
@@ -2331,7 +2343,7 @@ function buildGuideMessage() {
     '',
     'COSTCO PRICE DROPS',
     '• COSTCO — items being watched',
-    '• COSTCO ADD — watch past receipts without logging them',
+    '• Starts by itself when you log a Costco receipt',
     '• COSTCO HELP — everything else',
     '',
     'QUERIES',
@@ -3895,6 +3907,14 @@ async function editLoggedExpense(ctx, changes) {
   await store.setJSON(`lastlog:${userId}`, {
     ...lastlog, ...next, uuid: result.uuid, loggedAt: new Date().toISOString(),
   });
+
+  if (isCostcoPurchase(lastlog.vendor)) {
+    await followExpenseEdit({
+      from: { uuid: lastlog.uuid, category: lastlog.category },
+      to: { uuid: result.uuid, category: next.category, sheetId: lastlog.sheetId },
+      txDate: changes.txDate,
+    });
+  }
 
   console.log(`bot-core: EDIT — ${next.vendor} → ${next.category} $${next.amount} by ${userId}`);
   const cardLine = next.paymentMethod ? `\nCard: ${next.paymentMethod}` : '';

@@ -12,7 +12,7 @@ for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN: 't', GEMINI_API_KEY: 'g', ANTHROPIC_API_KEY: 'a', VITE_TEMPLATE_SHEET_ID: 'tpl', ALLOWED_EMAILS: 'me@x.com',
 })) vi.stubEnv(k, v);
 
-const h = vi.hoisted(() => ({ db: null, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 }));
+const h = vi.hoisted(() => ({ db: null, split: true, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 }));
 
 const store = {
   data: new Map(),
@@ -36,7 +36,7 @@ vi.mock('../../functions/lib/_drive.mjs', () => ({
 }));
 vi.mock('../../functions/lib/_item-llm.mjs', () => ({ categorizeItemsBatch: async ({ items }) => ({ results: items.map(() => null) }) }));
 vi.mock('../../functions/lib/_sheets.mjs', () => ({
-  getCurrentMonthSheetId: async () => 'sheet', getUserSettings: async () => ({ splitReceiptVendors: [{ name: 'Costco', patterns: ['costco'] }], llmCategorize: false }),
+  getCurrentMonthSheetId: async () => 'sheet', getUserSettings: async () => ({ splitReceiptVendors: h.split ? [{ name: 'Costco', patterns: ['costco'] }] : [], llmCategorize: false }),
   appendExpense: async () => { const uuid = `tx_${++h.n}`; h.rows.add(uuid); return { uuid }; },
   deleteExpenseByUUID: async ({ uuid }) => { h.rows.delete(uuid); }, updateExpenseAmountByUUID: async () => ({}),
   expenseRowExists: async ({ uuid }) => h.rows.has(uuid),
@@ -46,8 +46,9 @@ vi.mock('../../functions/lib/_sheets.mjs', () => ({
   checkMonthExists: async () => true, getLatestMonthData: async () => ({}), createMonth: async () => ({}), addSmartRule: async () => 'added',
 }));
 
-const { handleMediaMessage, handleTextReply } = await import('../../functions/lib/_bot-core.mjs');
+const { handleMediaMessage, handleTextReply, handleAttachMedia } = await import('../../functions/lib/_bot-core.mjs');
 const { runCostcoCheck, fetchSavings } = await import('../../functions/lib/_costco-check.mjs');
+const { CATEGORIES } = await import('../../functions/lib/_extraction.mjs');
 const { parseSavingsPage } = await import('../../functions/lib/_costco.mjs');
 
 const USER = '42';
@@ -79,7 +80,7 @@ const page = (milk = { price: '9.99', off: '5' }, valid = '12/21/26 - 1/18/27') 
 const check = (html = page(), opts = {}) => runCostcoCheck({ fetchSale: async (today) => parseSavingsPage(html, today), ...opts });
 
 beforeEach(async () => {
-  Object.assign(h, { db: createFakeDb(), extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 });
+  Object.assign(h, { db: createFakeDb(), split: true, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 });
   store.data.clear();
   replies = [];
   at('2026-12-10');
@@ -136,14 +137,71 @@ describe('saving a receipt', () => {
     await check();
     expect(h.sent[0].text).toContain('about $5.00 to claim');
   });
-  it('says so when one photo holds several receipts', async () => {
-    h.extraction = { ok: true, transactions: [structuredClone(RECEIPT), { ...structuredClone(RECEIPT), purchase_date: '2026-12-09' }] };
+  it('watches every receipt in one photo as each is approved', async () => {
+    const second = { ...structuredClone(RECEIPT), purchase_date: '2026-12-09', total_amount: 14.99, items: [RECEIPT.items[0]], multi_buys: [] };
+    h.extraction = { ok: true, transactions: [structuredClone(RECEIPT), second] };
     await handleMediaMessage(ctx(), 'aGk=', 'image/jpeg');
-    expect(replies.map(r => r.text).join()).toContain('more than one receipt');
-    await say('CANCEL ALL');
-    await say('COSTCO ADD');
-    await handleMediaMessage(ctx(), 'aGk=', 'image/jpeg');
+    expect(receipts()).toEqual([]);
+    await say('YES');
+    expect(last()).toContain('👀 Watching 2 items');
+    await say('YES');
+    expect(last()).toContain('👀 Watching 1 item ');
     expect(receipts()).toHaveLength(2);
+    expect(replies.map(r => r.text).join()).not.toContain('COSTCO ADD');
+    at('2026-12-24');
+    expect((await check()).drops).toBe(2);
+  });
+  it('does not watch a receipt that was cancelled', async () => {
+    await photo();
+    await say('CANCEL');
+    expect(receipts()).toEqual([]);
+  });
+
+  describe('logged as one expense, without a category split', () => {
+    beforeEach(async () => { h.split = false; await log(); });
+
+    it('is watched and checked all the same', async () => {
+      expect(last()).toContain('Receipt logged!');
+      expect(last()).toContain('👀 Watching 2 items for price drops until Jan 9.');
+      expect(receipts()[0].rows).toEqual([{ splitId: 'tx_1', category: 'Grocery', uuid: 'tx_1', sheetId: 'sheet' }]);
+      at('2026-12-24');
+      expect((await check()).sent).toBe(1);
+    });
+    it('UNDO stops it', async () => {
+      await say('UNDO');
+      expect(receipts()[0].status).toBe('void');
+    });
+    const toHealth = () => say(`edit:lastcat:${CATEGORIES.indexOf('Health')}`);
+    it('is still watched after its category is edited', async () => {
+      await toHealth();
+      expect(receipts()[0]).toMatchObject({ rows: [{ splitId: 'tx_2', uuid: 'tx_2', category: 'Health' }], items: [{ category: 'Health' }, { category: 'Health' }] });
+      at('2026-12-24');
+      expect((await check()).sent).toBe(1);
+    });
+    it('UNDO still stops it after an edit', async () => {
+      await toHealth();
+      await say('UNDO');
+      expect(receipts()[0].status).toBe('void');
+    });
+    it('takes a corrected date from the edited expense', async () => {
+      await say('edit:lf:date');
+      await say('2026-12-08');
+      expect(receipts()[0]).toMatchObject({ purchaseDate: '2026-12-08', expiresOn: '2027-01-07' });
+    });
+  });
+
+  it('starts when a photo is attached to a typed Costco expense', async () => {
+    const entry = { uuid: 'tx_9', category: 'Grocery', vendor: 'Costco', amount: 52.95, sheetId: 'sheet', year: 2026, month: 'December' };
+    h.rows.add('tx_9');
+    h.extraction = { ok: true, transactions: [structuredClone(RECEIPT)] };
+    await handleAttachMedia(ctx(), 'aGk=', 'image/jpeg', entry);
+    expect(last()).toContain('Receipt attached!');
+    expect(last()).toContain('👀 Watching 2 items');
+    await handleAttachMedia(ctx(), 'aGk=', 'image/jpeg', { ...entry, vendor: 'Safeway' });
+    expect(last()).not.toContain('👀');
+    h.extraction = { ok: false, error: 'illegible' };
+    await handleAttachMedia(ctx(), 'aGk=', 'image/jpeg', entry);
+    expect(last()).toContain('Receipt attached!');
   });
   it('ignores other shops and Costco Gas', async () => {
     await log({ store_name: 'Safeway' });

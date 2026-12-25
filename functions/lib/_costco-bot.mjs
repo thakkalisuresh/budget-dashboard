@@ -9,7 +9,7 @@ import { round2 } from './_receipt-discounts.mjs';
 import {
   addDays, buildCostcoItems, checkDays, costcoCode, fmtDate, fmtDay, isCostcoPurchase, isIsoDate, isOnlineVendor, WINDOW_DAYS,
 } from './_costco.mjs';
-import { alertsEnabled, editReceipt, listActiveReceipts, removeSplit, saveReceipt, setAlertsEnabled, syncSplit } from './_costco-store.mjs';
+import { alertsEnabled, editReceipt, listActiveReceipts, moveRow, removeSplit, saveReceipt, setAlertsEnabled, syncSplit } from './_costco-store.mjs';
 import { runCostcoCheck } from './_costco-check.mjs';
 
 // Longer than any healthy Firestore write; short enough to still reply in time.
@@ -91,6 +91,26 @@ export async function watchLoggedReceipt(ctx, { receipt, driveFileId, splitId, e
     await reportError('CST-002', e, { step: 'save' });
     return "👀 Couldn't set up price checks for this receipt. [CST-002]";
   }
+}
+
+/**
+ * The same, for a receipt logged as one expense instead of split by category.
+ * The row's own uuid stands in for a splitId.
+ */
+export function watchWholeReceipt(ctx, { data, driveFileId, category, uuid, sheetId }) {
+  const receipt = costcoReceiptFrom(data);
+  return watchLoggedReceipt(ctx, {
+    receipt, driveFileId, splitId: uuid,
+    entries: [{ category, uuid, sheetId }],
+    allItems: (receipt?.items || []).map(i => ({ code: i.code, category })),
+  });
+}
+
+/** Keep the watch in step with an edited expense. Never throws. */
+export async function followExpenseEdit({ from, to, txDate }) {
+  try {
+    await withTimeout(moveRow({ from, to, purchaseDate: isIsoDate(txDate) ? txDate : null }, localToday()));
+  } catch (e) { await reportError('CST-002', e, { step: 'edit' }); }
 }
 
 /** Keep the watch in step with UNDO. Never throws. */
