@@ -12,11 +12,11 @@ for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN: 't', GEMINI_API_KEY: 'g', ANTHROPIC_API_KEY: 'a', VITE_TEMPLATE_SHEET_ID: 'tpl', ALLOWED_EMAILS: 'me@x.com',
 })) vi.stubEnv(k, v);
 
-const h = vi.hoisted(() => ({ db: null, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [] }));
+const h = vi.hoisted(() => ({ db: null, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 }));
 
 const store = {
   data: new Map(),
-  async get(k) { return structuredClone(this.data.get(k) ?? null); },
+  async get(k) { if (h.failRead && k.startsWith(h.failRead)) throw new Error('unavailable'); return structuredClone(this.data.get(k) ?? null); },
   async setJSON(k, v) { this.data.set(k, structuredClone(v)); },
   async delete(k) { this.data.delete(k); },
   async list({ prefix }) { return { blobs: [...this.data.keys()].filter(k => k.startsWith(prefix)).map(key => ({ key })) }; },
@@ -25,7 +25,7 @@ const store = {
 
 vi.mock('../../functions/lib/firestore.mjs', () => ({ getDb: () => h.db }));
 vi.mock('../../functions/lib/_error-log.mjs', () => ({ reportError: async (code, e) => { h.errors.push([code, e.message]); } }));
-vi.mock('../../functions/lib/_extraction.mjs', async (orig) => ({ ...(await orig()), extractReceiptBatch: async () => h.extraction }));
+vi.mock('../../functions/lib/_extraction.mjs', async (orig) => ({ ...(await orig()), extractReceiptBatch: async () => { if (h.slowMs) vi.setSystemTime(Date.now() + h.slowMs); return h.extraction; } }));
 vi.mock('../../functions/lib/_telegram.mjs', async (orig) => ({
   ...(await orig()),
   sendMessage: async (chatId, text, markup) => { h.sent.push({ chatId, text, markup }); return { ok: h.ok, status: h.ok ? 200 : 400 }; },
@@ -79,7 +79,7 @@ const page = (milk = { price: '9.99', off: '5' }, valid = '12/21/26 - 1/18/27') 
 const check = (html = page(), opts = {}) => runCostcoCheck({ fetchSale: async (today) => parseSavingsPage(html, today), ...opts });
 
 beforeEach(async () => {
-  Object.assign(h, { db: createFakeDb(), extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [] });
+  Object.assign(h, { db: createFakeDb(), extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 });
   store.data.clear();
   replies = [];
   at('2026-12-10');
@@ -108,6 +108,42 @@ describe('saving a receipt', () => {
     await log();
     expect(last()).toContain('✅ Logged COSTCO');
     expect(last()).toContain('CST-002');
+  });
+  it('cannot log twice when the price-check save hangs', async () => {
+    await photo();
+    h.db.runTransaction = () => new Promise(() => {});
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const first = say('YES');
+      await vi.advanceTimersByTimeAsync(3000);
+      await say('YES');
+      expect(h.rows.size).toBe(1);
+      await vi.advanceTimersByTimeAsync(6000);
+      await first;
+      expect(last()).toContain('✅ Logged COSTCO');
+      expect(last()).toContain('CST-002');
+    } finally {
+      vi.useFakeTimers({ toFake: ['Date'] });
+    }
+  });
+  it('recognises the same receipt when a digit or the date is read differently', async () => {
+    await log();
+    const [a, b] = RECEIPT.items;
+    await log({ items: [a, { ...b, code: '1000007' }] });
+    await log({ purchase_date: null });
+    expect(receipts()).toHaveLength(1);
+    at('2026-12-24');
+    await check();
+    expect(h.sent[0].text).toContain('about $5.00 to claim');
+  });
+  it('says so when one photo holds several receipts', async () => {
+    h.extraction = { ok: true, transactions: [structuredClone(RECEIPT), { ...structuredClone(RECEIPT), purchase_date: '2026-12-09' }] };
+    await handleMediaMessage(ctx(), 'aGk=', 'image/jpeg');
+    expect(replies.map(r => r.text).join()).toContain('more than one receipt');
+    await say('CANCEL ALL');
+    await say('COSTCO ADD');
+    await handleMediaMessage(ctx(), 'aGk=', 'image/jpeg');
+    expect(receipts()).toHaveLength(2);
   });
   it('ignores other shops and Costco Gas', async () => {
     await log({ store_name: 'Safeway' });
@@ -145,6 +181,12 @@ describe('the scheduled check', () => {
     await check();
     expect((await check(page({ price: '7.99', off: '7' }))).sent).toBe(1);
     expect(h.sent[1].text).toContain('$7.00');
+  });
+  it('speaks up when a new sale starts after an unclaimed one ended', async () => {
+    await check(page(undefined, '12/21/26 - 12/27/26'));
+    at('2026-12-31');
+    expect((await check(page(undefined, '12/28/26 - 1/18/27'))).sent).toBe(1);
+    expect(h.sent[1].text).toContain('Ask by Jan 9');
   });
   it('gives one last call within 3 days of the deadline', async () => {
     await check();
@@ -209,6 +251,16 @@ describe('buttons', () => {
     expect((await check()).sent).toBe(0);
     expect((await check(page({ price: '8.99', off: '6' }))).sent).toBe(1);
     expect(h.sent[1].text).toContain('Paid $9.99, now $8.99');
+    // That one untapped: the claimed $9.99 still counts, not the original price.
+    expect((await check(page({ price: '7.99', off: '7' }))).sent).toBe(1);
+    expect(h.sent[2].text).toContain('Paid $9.99, now $7.99. Get back about <b>$2.00</b>');
+  });
+  it('an old button claims the price it showed', async () => {
+    await check(page({ price: '7.99', off: '7' }));
+    await say(yes);
+    expect(last()).toContain('claimed at $9.99');
+    expect((await check(page({ price: '7.99', off: '7' }))).sent).toBe(1);
+    expect(h.sent[2].text).toContain('Paid $9.99, now $7.99');
   });
   it('not a match: never again', async () => {
     await say(no);
@@ -245,6 +297,14 @@ describe('undo and corrections', () => {
     at('2026-12-24');
     expect((await check()).sent).toBe(1);
   });
+  it('follows it even after its item number was corrected', async () => {
+    await log();
+    await say('COSTCO');
+    await say('COSTCO FIX 1 number 1000009');
+    const { splitId } = store.data.get(`lastlog:${USER}`);
+    await say(`SPLITFIXCAT:${splitId}:0:Health`);
+    expect(receipts()[0].items[0]).toMatchObject({ code: '1000009', category: 'Health' });
+  });
 });
 
 describe('COSTCO commands', () => {
@@ -266,6 +326,45 @@ describe('COSTCO commands', () => {
     vi.setSystemTime(new Date('2026-12-10T17:11:00Z'));
     await photo();
     expect(last()).toContain('split summary');
+  });
+  it('ADD covers a photo that takes longer to read than the mode lasts', async () => {
+    await say('COSTCO ADD');
+    vi.setSystemTime(Date.now() + 9.9 * 60_000);
+    h.slowMs = 20_000;
+    await photo();
+    expect(last()).toContain('Not logged as an expense');
+  });
+  it('asks for the photo again when it cannot tell whether ADD is on', async () => {
+    await say('COSTCO ADD');
+    h.failRead = 'awaiting_costco';
+    await photo();
+    expect(last()).toContain('send it again');
+    expect([...store.data.keys()].some(k => k.startsWith('split_confirm'))).toBe(false);
+  });
+  it('ADD works while the bot is waiting for another answer', async () => {
+    store.data.set(`awaiting_add:${USER}`, { amount: 45.23, missing: 'vendor', expires: '2026-12-11T00:00:00Z' });
+    await say('COSTCO ADD');
+    await photo();
+    expect(last()).toContain('Not logged as an expense');
+  });
+  it.each([['COSTCO FIX 3 12.99', 'what to change'], ['COSTCO FIX 3 price', 'what to change'], ['COSTCO REMOVE 3 4', 'One at a time'], ['COSTCO ALERTS 5', 'ALERTS ON'], ['COSTCO DATE soon', 'date on the receipt']])(
+    'explains %s instead of offering to log it', async (text, reply) => {
+      await say(text);
+      expect(last()).toContain(reply);
+      expect([...store.data.keys()].some(k => k.startsWith('confirm:'))).toBe(false);
+    });
+  it('DATE understands a month name', async () => {
+    at('2027-01-04');
+    await log({ purchase_date: null });
+    await say('COSTCO DATE Dec 20');
+    expect(receipts()[0].purchaseDate).toBe('2026-12-20');
+  });
+  it('correcting only the number keeps a doubtful price flagged', async () => {
+    await log({ discounts: [{ applies_to_code: '1000003', amount: 4 }], total_amount: 48.95 });
+    await say('COSTCO');
+    await say('COSTCO FIX 1 number 1000003');
+    expect(last()).toContain('Still unsure what you paid');
+    expect(receipts()[0].items[0].uncertain).toBe(true);
   });
   it('ADD explains receipts it cannot use', async () => {
     await say('COSTCO ADD');

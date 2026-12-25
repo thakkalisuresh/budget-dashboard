@@ -9,7 +9,7 @@
  * Clients can't read this: firestore.rules denies everything by default.
  */
 import { getDb } from './firestore.mjs';
-import { addDays, receiptId, WINDOW_DAYS } from './_costco.mjs';
+import { addDays, receiptId, sameReceipt, WINDOW_DAYS } from './_costco.mjs';
 
 export const RECEIPTS = 'costco_receipts';
 const CONFIG = 'config';
@@ -39,12 +39,15 @@ async function mutate(id, fn) {
  * @returns { id, existed, doc }
  */
 export async function saveReceipt({ rows = [], manual = false, ...receipt }, { today }) {
-  const id = receiptId(receipt);
+  // Prefer a copy already being watched, even if it was read slightly differently.
+  const id = (await listActiveReceipts(today)).find(r => sameReceipt(r, receipt))?.id || receiptId(receipt);
   let existed = false;
   const doc = await mutate(id, (cur) => {
     existed = cur?.status === 'active';
     if (existed) {
-      return { ...cur, manual: cur.manual || manual, rows: [...cur.rows, ...rows] };
+      const dated = !cur.purchaseDate && receipt.purchaseDate
+        ? { purchaseDate: receipt.purchaseDate, expiresOn: addDays(receipt.purchaseDate, WINDOW_DAYS) } : {};
+      return { ...cur, ...dated, manual: cur.manual || manual, rows: [...cur.rows, ...rows] };
     }
     return {
       ...receipt, id, manual, rows,
@@ -66,9 +69,16 @@ export async function listActiveReceipts(today) {
     .sort((a, b) => (a.purchaseDate || '').localeCompare(b.purchaseDate || '') || a.id.localeCompare(b.id));
 }
 
+/** The watched receipt that one logging belongs to, or null. */
+async function idForSplit(splitId, today) {
+  if (!splitId) return null;
+  return (await listActiveReceipts(today)).find(r => r.rows.some(row => row.splitId === splitId))?.id || null;
+}
+
 /** UNDO: forget the rows from one logging; stop watching when none are left. */
-export function removeSplit(id, splitId) {
-  return mutate(id, (cur) => {
+export async function removeSplit(splitId, today) {
+  const id = await idForSplit(splitId, today);
+  return id && mutate(id, (cur) => {
     if (!cur) return null;
     const rows = cur.rows.filter(r => r.splitId !== splitId);
     return { ...cur, rows, status: rows.length || cur.manual ? cur.status : 'void' };
@@ -76,14 +86,15 @@ export function removeSplit(id, splitId) {
 }
 
 /** "Fix a category" can move an item to a different row. Follow it there. */
-export function syncSplit(id, { splitId, entries, code, category }) {
-  return mutate(id, (cur) => cur && {
+export async function syncSplit({ splitId, entries, code, category }, today) {
+  const id = await idForSplit(splitId, today);
+  return id && mutate(id, (cur) => cur && {
     ...cur,
     rows: [
       ...cur.rows.filter(r => r.splitId !== splitId),
       ...entries.map(e => ({ splitId, category: e.category, uuid: e.uuid, sheetId: e.sheetId })),
     ],
-    items: cur.items.map(i => (i.code === code ? { ...i, category } : i)),
+    items: cur.items.map(i => ((i.readCode || i.code) === code ? { ...i, category } : i)),
   });
 }
 
@@ -100,7 +111,9 @@ export function recordAlerts(id, updates) {
     for (const [code, a] of Object.entries(updates)) {
       // A tap that landed while the message was going out wins.
       if (alerts[code]?.status === 'dismissed') continue;
-      alerts[code] = a;
+      // What an earlier claim brought the price down to outlives newer alerts.
+      const claimed = alerts[code]?.claimedPrice;
+      alerts[code] = claimed == null ? a : { ...a, claimedPrice: claimed };
     }
     return { ...cur, alerts };
   });

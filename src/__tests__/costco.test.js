@@ -63,6 +63,10 @@ describe('buildCostcoItems', () => {
     const { items } = buildCostcoItems({ items: [item('1111111', 4.99, { quantity: 3 }), item('2222222', 5.99)], total_amount: 20.96, tax_amount: 0 });
     expect(items.map(i => i.uncertain)).toEqual([true, false]);
   });
+  it('distrusts a multi-buy price when unread tax could be hiding the gap', () => {
+    const { items } = buildCostcoItems({ items: [item('1111111', 4.99, { quantity: 3 }), item('2222222', 180)], total_amount: 194.97, tax_amount: null });
+    expect(items.map(i => i.uncertain)).toEqual([true, false]);
+  });
   it('marks weights, and skips lines without an item number', () => {
     const r = buildCostcoItems({ items: [item('33333', 18.42, { sold_by_weight: true }), item('44444', 7.1, { quantity: 1.42 }), item(null, 3)], total_amount: 28.52 });
     expect(r.items.map(i => i.byWeight)).toEqual([true, true]);
@@ -157,7 +161,7 @@ describe('findDrops', () => {
     expect(run(receipt({ alerts: { 1000001: { status: 'dismissed' } } }), saleOf())).toEqual([]);
   });
   it('after a claim, measures from the adjusted price', () => {
-    const r = receipt({ alerts: { 1000001: { status: 'claimed', newPrice: 9.99 } } });
+    const r = receipt({ alerts: { 1000001: { status: 'claimed', newPrice: 9.99, claimedPrice: 9.99 } } });
     expect(run(r, saleOf())).toEqual([]);
     expect(run(r, saleOf({ final: 7.99, off: 7 }))[0]).toMatchObject({ paid: 9.99, back: 2 });
   });
@@ -165,6 +169,21 @@ describe('findDrops', () => {
     const later = receipt({ id: 'r2', purchaseDate: '2026-12-20', items: [{ code: '1000001', name: 'Socks', lines: [{ qty: 1, each: 11.99, gross: 11.99 }] }] });
     expect(run(receipt(), null, [later])[0]).toMatchObject({ back: 3, source: 'receipt', seenOn: '2026-12-20' });
     expect(run(later, null, [receipt()])).toEqual([]);
+  });
+  describe('comparing two receipts', () => {
+    const milk = (over, line) => receipt({ ...over, items: [{ code: '1000001', name: 'Socks', lines: [{ qty: 1, ...line }] }] });
+    const promo = milk({ id: 'r2', purchaseDate: '2026-12-15' }, { each: 9.99, gross: 14.99 });
+    it("ignores another receipt's instant saving once the page shows it is over", () => {
+      expect(run(receipt(), { items: new Map() }, [promo])).toEqual([]);
+      expect(run(receipt(), null, [promo])).toHaveLength(1);
+    });
+    it('ignores prices from a different warehouse', () => {
+      const cheap = (warehouse) => milk({ id: 'r2', purchaseDate: '2026-12-15', warehouse }, { each: 11.99, gross: 11.99 });
+      const here = receipt({ warehouse: 'Kirkland #8' });
+      expect(run(here, null, [cheap('Tacoma #95')])).toEqual([]);
+      expect(run(here, null, [cheap('KIRKLAND  #8')])).toHaveLength(1);
+      expect(run(here, null, [cheap('')])).toHaveLength(1);
+    });
   });
   it('does not mistake a lighter package for a drop', () => {
     const meat = (id, purchaseDate, each) => receipt({ id, purchaseDate, items: [{ code: '33333', name: 'Beef', lines: [{ qty: 1, each, gross: each }] }] });

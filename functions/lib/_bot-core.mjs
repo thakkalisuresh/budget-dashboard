@@ -45,7 +45,7 @@ import { applyDiscounts } from './_receipt-discounts.mjs';
 import { runToolLoop } from './_agent.mjs';
 import {
   costcoReceiptFrom, watchLoggedReceipt, unwatchSplit, followSplitFix, isCostcoAddMode,
-  handleCostcoAddReceipt, isCostcoCommand, handleCostcoCommand, handleCostcoCallback,
+  handleCostcoAddReceipt, isCostcoSubcommand, isCostcoList, handleCostcoCommand, handleCostcoCallback,
 } from './_costco-bot.mjs';
 import { AMOUNT_PENDING_PREFIX, parseReplyAmount, listAmountPending, completeAmountPending } from './_amount-pending.mjs';
 
@@ -231,6 +231,13 @@ export async function handleTextReply(ctx, text) {
     return await handleCostcoCallback(ctx, text.slice('cpa:'.length));
   }
 
+  // ── COSTCO ADD, FIX, … ──
+  // Ahead of the pending questions below, so "COSTCO ADD" can't be taken as the
+  // answer to "where?" and leave the next photo to be logged as an expense.
+  if (isCostcoSubcommand(text)) {
+    return await handleCostcoCommand(ctx, text);
+  }
+
   const normalized = text.trim().toUpperCase();
 
   // ── R10: capturing a typed value for a button-driven field edit ──
@@ -366,8 +373,8 @@ export async function handleTextReply(ctx, text) {
     return await handleAuditFix(ctx, text);
   }
 
-  // ── COSTCO … price-check commands ──
-  if (isCostcoCommand(text)) {
+  // ── COSTCO on its own: what's being watched ──
+  if (isCostcoList(text)) {
     return await handleCostcoCommand(ctx, text);
   }
 
@@ -591,8 +598,8 @@ export async function handleTextReply(ctx, text) {
           await reportError('BOT-002', err, { flow: 'undo-split' });
         }
       }
-      await unwatchSplit(lastlog.costcoId, lastlog.splitId);
       await store.delete(`lastlog:${userId}`);
+      await unwatchSplit(lastlog.splitId);
       console.log(`bot-core: UNDO split — ${lastlog.vendor} (${lastlog.entries.length} rows, ${failed} failed) by ${userId}`);
       if (failed > 0) {
         return ctx.send(`Removed ${lastlog.entries.length - failed} of ${lastlog.entries.length} split rows. Check the dashboard for the rest.`);
@@ -889,6 +896,16 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
     return ctx.send("You've reached 50 receipts today. Try again tomorrow. [BOT-006]");
   }
 
+  // COSTCO ADD: this photo is for price checks only and must never be logged.
+  // Decided before the slow extraction, so the mode can't lapse in between.
+  let costcoAddMode;
+  try {
+    costcoAddMode = await isCostcoAddMode(ctx);
+  } catch (e) {
+    await reportError('BOT-001', e, { step: 'costco-add-mode' });
+    return ctx.send('Something went wrong before I could read that. Please send it again. [BOT-001]');
+  }
+
   const baseReceiptId = crypto.randomUUID();
   const now = new Date();
 
@@ -901,8 +918,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
   const tExtract = Date.now() - t0;
   trail(`extracted ${extraction?.transactions?.length ?? 0} tx`);
 
-  // COSTCO ADD: this photo is for price checks only and must not be logged.
-  if (await isCostcoAddMode(ctx)) return await handleCostcoAddReceipt(ctx, extraction);
+  if (costcoAddMode) return await handleCostcoAddReceipt(ctx, extraction);
 
   if (!extraction.ok || extraction.transactions.length === 0) {
     await store.setJSON(`pending:${baseReceiptId}`, {
@@ -1080,6 +1096,11 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
   }
 
   console.log(`bot-core: batch ${baseReceiptId} extracted for ${userId} — ${batchTotal} transactions`);
+
+  // Queued items are logged whole, so their line items never reach the watch.
+  if (transactions.some(costcoReceiptFrom)) {
+    await ctx.send("👀 I can't watch Costco prices when a photo has more than one receipt. To add them, send COSTCO ADD and then this photo again.");
+  }
 
   // R2: reuse the conversionInfo already computed + stored for item 0 instead of
   // re-running maybeConvertCurrency (which double-converted foreign currencies
@@ -1717,13 +1738,8 @@ async function finalizeSplit(ctx, key, state) {
     }
   }
 
-  const watch = await watchLoggedReceipt(ctx, {
-    receipt: state.costco, driveFileId: state.driveFileId, splitId, entries, allItems,
-  });
-
   await store.setJSON(`lastlog:${userId}`, {
     split: true,
-    costcoId: watch?.id || null,
     entries,
     vendor: state.vendor,
     amount: Math.round(Object.values(groups).reduce((s, a) => s + a, 0) * 100) / 100,
@@ -1745,6 +1761,10 @@ async function finalizeSplit(ctx, key, state) {
   });
 
   await store.delete(key);
+  // Last, once a second YES has nothing left to log.
+  const watchLine = await watchLoggedReceipt(ctx, {
+    receipt: state.costco, driveFileId: state.driveFileId, splitId, entries, allItems,
+  });
   console.log(`bot-core: split logged for ${userId} — ${state.vendor}, ${entries.length} categories`);
 
   const lines = [
@@ -1754,7 +1774,7 @@ async function finalizeSplit(ctx, key, state) {
     }),
     '',
     `View Sheet: ${sheetUrl(sheetId)}`,
-    ...(watch ? ['', watch.line] : []),
+    ...(watchLine ? ['', watchLine] : []),
     '',
     'UNDO to reverse the whole split',
   ];
@@ -1945,7 +1965,7 @@ async function handleSplitFixCategory(ctx, text) {
   // correction starts from the new amounts.
   log.amount = Math.round(log.entries.reduce((s, e) => s + e.amount, 0) * 100) / 100;
   await store.setJSON(`lastlog:${userId}`, log);
-  await followSplitFix(log.costcoId, { splitId, entries: log.entries, item });
+  await followSplitFix({ splitId, entries: log.entries, item });
   console.log(`bot-core: split-fix ${item.name} ${from}→${toCategory} ($${amt}) for ${userId}`);
 
   const lines = [

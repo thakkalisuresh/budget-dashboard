@@ -406,7 +406,7 @@ async function callClaude(model, base64, mediaType, userPrompt) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 2048,
+      max_tokens: 4096,
       system: SYSTEM_PROMPT,
       messages: [{
         role: 'user',

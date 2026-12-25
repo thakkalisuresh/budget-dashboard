@@ -371,14 +371,16 @@ export function kbSplitFix(splitId) {
 
 /**
  * "I claimed it" / "Not a match" for each Costco price drop in a message,
- * numbered to match its text. callback_data: 6 + 16 + 1 + 8 = 31 bytes at most.
+ * numbered to match its text. The price (in cents) is part of the button, so a
+ * tap on an old message claims the price that message showed. callback_data:
+ * 6 + 16 + 1 + 8 + 1 + 7 = 39 bytes at most.
  */
 export function kbCostcoDrops(drops) {
-  return drops.map(({ receiptId, code }, i) => {
+  return drops.map(({ receiptId, code, price }, i) => {
     const n = drops.length > 1 ? `${i + 1}. ` : '';
     return [
-      { text: `${n}✅ I claimed it`, callback_data: `cpa:y:${receiptId}:${code}` },
-      { text: `${n}Not a match`, callback_data: `cpa:n:${receiptId}:${code}` },
+      { text: `${n}✅ I claimed it`, callback_data: `cpa:y:${receiptId}:${code}:${Math.round(price * 100)}` },
+      { text: `${n}Not a match`, callback_data: `cpa:n:${receiptId}:${code}:${Math.round(price * 100)}` },
     ];
   });
 }

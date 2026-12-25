@@ -80,6 +80,14 @@ export function isCostcoPurchase(vendor) {
 }
 export const isOnlineVendor = (vendor) => /costco\s*\.\s*com/i.test(String(vendor || ''));
 
+/** Two receipts known to be from different warehouses ("Kirkland #8", "Tacoma #95"). */
+function differentWarehouse(a, b) {
+  const key = (w) => /#\s*(\d+)/.exec(w || '')?.[1] || String(w || '').toLowerCase().replace(/[^a-z]/g, '');
+  const [x, y] = [key(a), key(b)];
+  // A name against a number can't be compared, so it isn't a known difference.
+  return Boolean(x && y) && /\d/.test(x) === /\d/.test(y) && x !== y;
+}
+
 /** Article number as bare digits ("E 0001860911" → "1860911"), or null. */
 export function costcoCode(raw) {
   const m = /^e?0*(\d{3,8})$/.exec(normDiscountCode(raw));
@@ -137,7 +145,7 @@ export function buildCostcoItems({ items = [], discounts = [], total_amount: tot
   const extra = Number(total) - sum - (Number(tax) || 0);
   const reconciles = Number.isFinite(extra)
     && extra > -0.05
-    && extra <= (tax == null ? Math.max(0.05, sum * 0.12) : 0.05);
+    && extra <= 0.05;
 
   const byCode = new Map();
   for (const p of products) {
@@ -200,6 +208,18 @@ export function buildCostcoItems({ items = [], discounts = [], total_amount: tot
 export function receiptId({ purchaseDate, total, items }) {
   const key = [purchaseDate || 'undated', Number(total).toFixed(2), ...items.map(i => i.code).sort()].join('|');
   return createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+/**
+ * The same paper receipt read twice, with a digit or the date read differently
+ * the second time: same total, compatible dates, mostly the same items.
+ */
+export function sameReceipt(a, b) {
+  if (Math.abs(a.total - b.total) > 0.005) return false;
+  if (a.purchaseDate && b.purchaseDate && a.purchaseDate !== b.purchaseDate) return false;
+  const codes = new Set(a.items.map(i => i.readCode || i.code));
+  const shared = b.items.filter(i => codes.has(i.readCode || i.code)).length;
+  return shared > 0 && shared >= Math.max(a.items.length, b.items.length) / 2;
 }
 
 /* ── Costco's US savings page ────────────────────────────────────────────── */
@@ -315,7 +335,7 @@ export function findDrops({ receipt, others = [], sale = null, today }) {
     const prior = receipt.alerts?.[item.code];
     if (prior?.status === 'dismissed') continue;
     // Once adjusted, the adjusted price is what was paid.
-    const paid = (u) => (prior?.status === 'claimed' ? Math.min(u.each, prior.newPrice) : u.each);
+    const paid = (u) => Math.min(u.each, prior?.claimedPrice ?? Infinity);
     const candidates = [];
 
     // A sale that was already running at purchase is already on the receipt.
@@ -331,9 +351,12 @@ export function findDrops({ receipt, others = [], sale = null, today }) {
     for (const o of others) {
       if (o.id === receipt.id || o.status !== 'active' || !o.purchaseDate) continue;
       if (Boolean(o.online) !== Boolean(online) || o.purchaseDate <= purchaseDate || o.purchaseDate > today) continue;
+      if (differentWarehouse(o.warehouse, receipt.warehouse)) continue;
       const match = o.items.find(i => i.code === item.code && !i.uncertain && !i.byWeight);
       if (!match || !match.lines.every(l => looksLikeShelfPrice(l.gross)) || !item.lines.every(l => looksLikeShelfPrice(l.gross))) continue;
-      const each = Math.min(...match.lines.map(l => l.each));
+      // An instant saving on that receipt may be over by now. The page says which
+      // sales are running, so when it is readable compare shelf prices only.
+      const each = Math.min(...match.lines.map(l => (sale ? l.gross : l.each)));
       if (!best || each < best.each) best = { each, seenOn: o.purchaseDate };
     }
     if (best) candidates.push({ priceFor: () => best.each, limit: null, saleEnd: null, source: 'receipt', seenOn: best.seenOn });

@@ -12,6 +12,8 @@ import {
 import { editReceipt, listActiveReceipts, removeSplit, saveReceipt, setAlertsEnabled, syncSplit } from './_costco-store.mjs';
 import { runCostcoCheck } from './_costco-check.mjs';
 
+// Longer than any healthy Firestore write; short enough to still reply in time.
+const SAVE_TIMEOUT_MS = 8000;
 const ADD_WINDOW_MS = 10 * 60 * 1000;
 const ADD_KEY = (userId) => `awaiting_costco:${userId}`;
 const LIST_KEY = (userId) => `costco_list:${userId}`;
@@ -19,6 +21,13 @@ const LIST_KEY = (userId) => `costco_list:${userId}`;
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const usd = (n) => `$${Number(n).toFixed(2)}`;
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Firestore retries quietly for a long time. A price check isn't worth that wait. */
+function withTimeout(promise) {
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), SAVE_TIMEOUT_MS); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
 
 /** The part of an extraction worth keeping, or null if it isn't a Costco receipt. */
 export function costcoReceiptFrom(data) {
@@ -48,7 +57,7 @@ function watchLine({ doc, existed }, today) {
  * Save a receipt the split flow has just logged. Never throws: the expense is
  * already written, and a lost price watch must not look like a lost expense.
  *
- * @returns { id, line } for lastlog and the reply, or null when not applicable
+ * @returns the line to add to the reply, or null when not applicable
  */
 export async function watchLoggedReceipt(ctx, { receipt, driveFileId, splitId, entries, allItems }) {
   if (!receipt) return null;
@@ -60,36 +69,35 @@ export async function watchLoggedReceipt(ctx, { receipt, driveFileId, splitId, e
       .map(i => ({ ...i, category: allItems.find(a => costcoCode(a.code) === i.code)?.category || null }))
       .filter(i => logged.has(i.category));
     if (!items.length) return null;
-    const saved = await saveReceipt({
+    const saved = await withTimeout(saveReceipt({
       ...receipt, items,
       userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: driveFileId || null,
       rows: entries.map(e => ({ splitId, category: e.category, uuid: e.uuid, sheetId: e.sheetId })),
-    }, { today });
-    return { id: saved.id, line: watchLine(saved, today) };
+    }, { today }));
+    return watchLine(saved, today);
   } catch (e) {
     await reportError('CST-002', e, { step: 'save' });
-    return { id: null, line: "👀 Couldn't set up price checks for this receipt. [CST-002]" };
+    return "👀 Couldn't set up price checks for this receipt. [CST-002]";
   }
 }
 
 /** Keep the watch in step with UNDO. Never throws. */
-export async function unwatchSplit(costcoId, splitId) {
-  if (!costcoId) return;
-  try { await removeSplit(costcoId, splitId); } catch (e) { await reportError('CST-002', e, { step: 'undo' }); }
+export async function unwatchSplit(splitId) {
+  try { await withTimeout(removeSplit(splitId, localToday())); } catch (e) { await reportError('CST-002', e, { step: 'undo' }); }
 }
 
 /** Keep the watch in step with "Fix a category". Never throws. */
-export async function followSplitFix(costcoId, { splitId, entries, item }) {
-  if (!costcoId) return;
+export async function followSplitFix({ splitId, entries, item }) {
   try {
-    await syncSplit(costcoId, { splitId, entries, code: costcoCode(item.code), category: item.category });
+    await withTimeout(syncSplit({ splitId, entries, code: costcoCode(item.code), category: item.category }, localToday()));
   } catch (e) { await reportError('CST-002', e, { step: 'split-fix' }); }
 }
 
 /* ── COSTCO ADD: save old receipts without logging them ──────────────────── */
 
+/** Throws if it can't tell: guessing "no" could log a photo that must not be. */
 export async function isCostcoAddMode(ctx) {
-  const s = await ctx.store.get(ADD_KEY(ctx.userId), { type: 'json' }).catch(() => null);
+  const s = await ctx.store.get(ADD_KEY(ctx.userId), { type: 'json' });
   if (!s) return false;
   if (new Date(s.expires) > new Date()) return true;
   await ctx.store.delete(ADD_KEY(ctx.userId)).catch(() => {});
@@ -103,30 +111,38 @@ export const endCostcoAddMode = (ctx) => ctx.store.delete(ADD_KEY(ctx.userId)).c
 export async function handleCostcoAddReceipt(ctx, extraction) {
   await keepAddMode(ctx);
   const tail = '\n\nNot logged as an expense. Send another, or COSTCO DONE.';
-  const receipt = (extraction?.ok ? extraction.transactions : []).map(costcoReceiptFrom).find(Boolean);
-  if (!receipt) return ctx.send(`I couldn't read Costco items from that. Try a clearer photo.${tail}`);
+  const receipts = (extraction?.ok ? extraction.transactions : []).map(costcoReceiptFrom).filter(Boolean);
+  if (!receipts.length) return ctx.send(`I couldn't read Costco items from that. Try a clearer photo.${tail}`);
   const today = localToday();
-  if (receipt.purchaseDate && addDays(receipt.purchaseDate, WINDOW_DAYS) < today) {
-    return ctx.send(`That one's from ${fmtDate(receipt.purchaseDate)}, more than ${WINDOW_DAYS} days ago, so there's nothing left to claim.${tail}`);
+  const lines = [];
+  for (const receipt of receipts) {
+    if (receipt.purchaseDate && addDays(receipt.purchaseDate, WINDOW_DAYS) < today) {
+      lines.push(`👀 The one from ${fmtDate(receipt.purchaseDate)} is more than ${WINDOW_DAYS} days ago, so there's nothing left to claim.`);
+      continue;
+    }
+    try {
+      lines.push(watchLine(await saveReceipt({
+        ...receipt, items: receipt.items.map(i => ({ ...i, category: null })),
+        userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: null, manual: true,
+      }, { today }), today));
+    } catch (e) {
+      await reportError('CST-002', e, { step: 'add' });
+      lines.push("Couldn't save that receipt. Try again in a minute. [CST-002]");
+    }
   }
-  try {
-    const saved = await saveReceipt({
-      ...receipt, items: receipt.items.map(i => ({ ...i, category: null })),
-      userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: null, manual: true,
-    }, { today });
-    return ctx.send(`${watchLine(saved, today)}${tail}`);
-  } catch (e) {
-    await reportError('CST-002', e, { step: 'add' });
-    return ctx.send("Couldn't save that receipt. Try again in a minute. [CST-002]");
-  }
+  return ctx.send(lines.join('\n') + tail);
 }
 
 /* ── Commands ────────────────────────────────────────────────────────────── */
 
-const COMMAND = /^costco(?:\s+(add|done|check|help|alerts\s+(?:on|off)|date\s+\S+|remove\s+#?\d+|fix\s+#?\d+\s+\S+\s+\S+))?$/i;
+// Loose after fix/remove/date/alerts: a mistyped one gets help, not an offer to
+// log an expense at "COSTCO FIX". "Costco 45.23 Grocery" is still an expense.
+const SUBCOMMAND = /^costco\s+(?:(?:add|done|check|help)|(?:fix|remove|date|alerts)\b.*)$/i;
 
-/** Only exact commands, so "Costco 45.23 Grocery" is still an expense. */
-export const isCostcoCommand = (text) => COMMAND.test(text.trim());
+/** COSTCO plus a command word. Can't be an answer to any question the bot asks. */
+export const isCostcoSubcommand = (text) => SUBCOMMAND.test(text.trim());
+/** Just "Costco": the list, unless the bot had asked "where?". */
+export const isCostcoList = (text) => /^costco$/i.test(text.trim());
 
 const HELP = [
   'COSTCO PRICE CHECKS',
@@ -146,17 +162,25 @@ export async function handleCostcoCommand(ctx, text) {
       case '': return await sendList(ctx);
       case 'help': return await ctx.send(HELP);
       case 'add':
+        // A waiting ATTACH would otherwise take the first photo.
+        await ctx.store.delete(`awaiting_attach:${ctx.userId}`).catch(() => {});
         await keepAddMode(ctx);
         return await ctx.send("Send me your Costco receipt photos from the last 30 days. I'll watch their prices and won't log them as expenses.\n\nSend COSTCO DONE when you're finished. This turns off by itself after 10 minutes.");
       case 'done':
         await endCostcoAddMode(ctx);
         return await ctx.send('Done. New receipts will be logged as expenses again.');
-      case 'date': return await setDate(ctx, args[0]);
-      case 'remove': return await removeItem(ctx, args[0]);
-      case 'fix': return await fixItem(ctx, ...args);
+      case 'date': return await setDate(ctx, args.join(' '));
+      case 'remove':
+        if (args.length !== 1) return await ctx.send('One at a time, like: COSTCO REMOVE 3');
+        return await removeItem(ctx, args[0]);
+      case 'fix':
+        if (args.length !== 3) return await ctx.send('Tell me what to change, like: COSTCO FIX 3 price 12.99 (or number 1234567, or qty 2)');
+        return await fixItem(ctx, ...args);
       case 'check': return await checkNow(ctx);
       case 'alerts': {
-        const on = args[0].toLowerCase() === 'on';
+        const word = args.join(' ').toLowerCase();
+        if (word !== 'on' && word !== 'off') return await ctx.send('Send COSTCO ALERTS ON or COSTCO ALERTS OFF.');
+        const on = word === 'on';
         await setAlertsEnabled(on);
         return await ctx.send(on
           ? 'Costco alerts are on. I check on Monday and Thursday mornings and only message when there\'s something to claim.'
@@ -241,7 +265,7 @@ async function fixItem(ctx, number, field, rawValue) {
   if (what === 'price') {
     if (!(value > 0)) return ctx.send('Send the price paid for one, like: COSTCO FIX 3 price 12.99');
     // Keep any known saving, so `gross` stays the price before discounts.
-    change = (i) => ({ ...i, lines: i.lines.map(l => ({ ...l, each: value, gross: round2(value + Math.max(0, l.gross - l.each)) })) });
+    change = (i) => ({ ...i, uncertain: false, byWeight: false, lines: i.lines.map(l => ({ ...l, each: value, gross: round2(value + Math.max(0, l.gross - l.each)) })) });
   } else if (what === 'qty' || what === 'quantity') {
     if (!Number.isInteger(value) || value < 1 || value > 99) return ctx.send('Send a whole number, like: COSTCO FIX 3 qty 2');
     // The line total was read from the receipt; only its split per unit changes.
@@ -252,7 +276,7 @@ async function fixItem(ctx, number, field, rawValue) {
   } else if (what === 'number' || what === 'code' || what === 'item') {
     const code = costcoCode(rawValue);
     if (!code) return ctx.send('Send the item number from the receipt, like: COSTCO FIX 3 number 1234567');
-    change = (i) => ({ ...i, code });
+    change = (i) => ({ ...i, code, readCode: i.readCode || i.code });
   } else {
     return ctx.send('I can fix price, number or qty. Example: COSTCO FIX 3 price 12.99');
   }
@@ -262,7 +286,7 @@ async function fixItem(ctx, number, field, rawValue) {
   await editReceipt(target.id, ctx.userId, (doc) => {
     const item = doc.items.find(i => i.code === target.code);
     if (!item) return null;
-    const next = { ...change(item), uncertain: false, byWeight: false };
+    const next = change(item);
     if (next.code !== item.code && doc.items.some(i => i.code === next.code)) { clash = true; return null; }
     fixed = next;
     return {
@@ -279,13 +303,22 @@ async function fixItem(ctx, number, field, rawValue) {
     const entries = list.entries.map(e => (e.id === target.id && e.code === target.code ? { ...e, code: fixed.code } : e));
     await ctx.store.setJSON(LIST_KEY(ctx.userId), { entries });
   }
-  return ctx.send(`Updated: ${itemLine(Number(String(number).replace('#', '')), fixed, null)}`);
+  const n = Number(String(number).replace('#', ''));
+  return ctx.send(`Updated: ${itemLine(n, fixed, null)}`
+    + (fixed.uncertain ? `\n\nStill unsure what you paid. Send COSTCO FIX ${n} price and the price of one.` : ''));
 }
 
 async function setDate(ctx, raw) {
   const today = localToday();
-  const short = /^(\d{1,2})[/-](\d{1,2})$/.exec(raw);
-  const date = repairPurchaseYear(normalizePurchaseDate(short ? `${short[1]}/${short[2]}/${today.slice(0, 4)}` : raw), today);
+  // Date.parse accepts almost anything ("soon, 2026" is January 1), so only
+  // recognisable dates get that far. No year means the most recent one.
+  const year = today.slice(0, 4);
+  const numeric = /^(\d{1,2})[/-](\d{1,2})$/.exec(raw);
+  const named = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}(,? \d{4})?$/i.exec(raw);
+  const dated = /^\d{1,2}[/-]\d{1,2}[/-](\d{2}|\d{4})$|^\d{4}-\d{1,2}-\d{1,2}$/.test(raw);
+  const full = numeric ? `${numeric[1]}/${numeric[2]}/${year}` : named && !named[1] ? `${raw}, ${year}` : named || dated ? raw : '';
+  const parsed = normalizePurchaseDate(full);
+  const date = isIsoDate(parsed) && parsed > today ? `${Number(parsed.slice(0, 4)) - 1}${parsed.slice(4)}` : repairPurchaseYear(parsed, today);
   if (!isIsoDate(date) || date > today) return ctx.send('Send the date on the receipt, like: COSTCO DATE 12/20');
   const undated = (await mine(ctx)).filter(r => !r.purchaseDate).sort((a, b) => a.savedAt.localeCompare(b.savedAt)).pop();
   if (!undated) return ctx.send('No Costco receipt is waiting for a date.');
@@ -304,19 +337,22 @@ async function checkNow(ctx) {
 /* ── Alert buttons: cpa:y:<receipt>:<code> / cpa:n:<receipt>:<code> ──────── */
 
 export async function handleCostcoCallback(ctx, payload) {
-  const m = /^([yn]):([0-9a-f]{16}):(\d{3,8})$/.exec(payload);
+  const m = /^([yn]):([0-9a-f]{16}):(\d{3,8}):(\d{1,7})$/.exec(payload);
   if (!m) return;
-  const [, answer, id, code] = m;
+  const [, answer, id, code, cents] = m;
+  const price = Number(cents) / 100;
   let name = null;
-  let back = 0;
+  let back = null;
   try {
     await editReceipt(id, ctx.userId, (doc) => {
       const alert = doc.alerts?.[code];
       const item = doc.items.find(i => i.code === code);
       if (!alert || !item) return null;
       name = item.name;
-      back = alert.back;
-      return { ...doc, alerts: { ...doc.alerts, [code]: { ...alert, status: answer === 'y' ? 'claimed' : 'dismissed' } } };
+      // An older message's button: claimed, but not at the latest price.
+      back = price === alert.newPrice ? alert.back : null;
+      const next = answer === 'y' ? { ...alert, status: 'claimed', claimedPrice: price } : { ...alert, status: 'dismissed' };
+      return { ...doc, alerts: { ...doc.alerts, [code]: next } };
     });
   } catch (e) {
     await reportError('CST-002', e, { step: 'button' });
@@ -324,6 +360,6 @@ export async function handleCostcoCallback(ctx, payload) {
   }
   if (!name) return ctx.send("I'm not watching that item any more.");
   return ctx.send(answer === 'y'
-    ? `🎉 Marked ${esc(name)} as claimed (${usd(back)}). I'll only mention it again if it drops further.`
+    ? `🎉 Marked ${esc(name)} as claimed${back == null ? ` at ${usd(price)}` : ` (${usd(back)})`}. I'll only mention it again if it drops further.`
     : `OK, no more alerts for ${esc(name)} on that receipt.`);
 }

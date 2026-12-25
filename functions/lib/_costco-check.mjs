@@ -59,7 +59,10 @@ export function pickNews({ receipt, drops, today }) {
   const seen = new Set();
   for (const d of drops) {
     const prior = receipt.alerts?.[d.code];
-    const better = !prior || prior.status === 'claimed' || d.newPrice < prior.newPrice - 0.005;
+    const better = !prior || prior.status === 'claimed'
+      // The old alert's deadline passed unclaimed, and a new sale has started.
+      || prior.claimBy < today
+      || d.newPrice < prior.newPrice - 0.005;
     if (!better) continue;
     seen.add(d.code);
     news.push({ ...d, kind: 'drop' });
@@ -140,7 +143,7 @@ export async function runCostcoCheck({ today = localToday(), dryRun = false, fet
       const batch = list.slice(i, i + DROPS_PER_MESSAGE);
       try {
         const res = await sendMessage(chatId, buildDropMessage(batch, today),
-          kbCostcoDrops(batch.map(b => ({ receiptId: b.receipt.id, code: b.news.code }))));
+          kbCostcoDrops(batch.map(b => ({ receiptId: b.receipt.id, code: b.news.code, price: b.news.newPrice }))));
         if (!res?.ok) throw new Error(`Telegram refused the message (HTTP ${res?.status ?? '?'})`);
         out.sent += batch.length;
         await recordBatch(batch, today);
