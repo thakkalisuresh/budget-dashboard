@@ -7,9 +7,9 @@ import { localToday } from './_time.mjs';
 import { normalizePurchaseDate, repairPurchaseYear } from './_extraction.mjs';
 import { round2 } from './_receipt-discounts.mjs';
 import {
-  addDays, buildCostcoItems, costcoCode, fmtDate, isCostcoPurchase, isIsoDate, isOnlineVendor, WINDOW_DAYS,
+  addDays, buildCostcoItems, checkDays, costcoCode, fmtDate, fmtDay, isCostcoPurchase, isIsoDate, isOnlineVendor, WINDOW_DAYS,
 } from './_costco.mjs';
-import { editReceipt, listActiveReceipts, removeSplit, saveReceipt, setAlertsEnabled, syncSplit } from './_costco-store.mjs';
+import { alertsEnabled, editReceipt, listActiveReceipts, removeSplit, saveReceipt, setAlertsEnabled, syncSplit } from './_costco-store.mjs';
 import { runCostcoCheck } from './_costco-check.mjs';
 
 // Longer than any healthy Firestore write; short enough to still reply in time.
@@ -45,12 +45,20 @@ export function costcoReceiptFrom(data) {
 }
 
 /** One line for the reply that just logged or saved a receipt. */
-function watchLine({ doc, existed }, today) {
+async function watchLine({ doc, existed }, today) {
   if (!doc.purchaseDate) return "👀 I couldn't read the purchase date. Send COSTCO DATE 12/20 (the real date) to watch prices.";
   if (doc.expiresOn < today) return `👀 Bought more than ${WINDOW_DAYS} days ago, so there's nothing left to claim.`;
   const check = doc.items.filter(i => i.uncertain).length;
+  const days = checkDays(today, doc.expiresOn);
+  // If the setting can't be read, assume the default.
+  const on = await withTimeout(alertsEnabled()).catch(() => true);
+  const schedule = !on ? 'Alerts are off, so I won\'t message you. Turn them on with COSTCO ALERTS ON.'
+    : !days.length ? `That's before my next check, so I won't catch any more drops on this receipt.`
+    : days.length === 1 ? `One check left: ${fmtDay(days[0])} at 8 AM. I'll message you only if there's money to claim.`
+    : `I check every Monday and Thursday at 8 AM. Next: ${fmtDay(days[0])}. Last: ${fmtDay(days.at(-1))}. I'll message you only if there's money to claim.`;
   return `👀 ${existed ? 'Already watching' : 'Watching'} ${plural(doc.items.length, 'item')} for price drops until ${fmtDate(doc.expiresOn)}.`
     + (check ? ` ${check} need${check === 1 ? 's' : ''} checking: send COSTCO.` : '')
+    + `\n${schedule}`
     + (doc.dateAssumed ? "\nI couldn't see the purchase date, so I assumed today. If that's wrong, send COSTCO DATE 12/20 (the real date)." : '');
 }
 
@@ -78,7 +86,7 @@ export async function watchLoggedReceipt(ctx, { receipt, driveFileId, splitId, e
       userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: driveFileId || null,
       rows: entries.map(e => ({ splitId, category: e.category, uuid: e.uuid, sheetId: e.sheetId })),
     }, { today }));
-    return watchLine(saved, today);
+    return await watchLine(saved, today);
   } catch (e) {
     await reportError('CST-002', e, { step: 'save' });
     return "👀 Couldn't set up price checks for this receipt. [CST-002]";
@@ -125,7 +133,7 @@ export async function handleCostcoAddReceipt(ctx, extraction) {
       continue;
     }
     try {
-      lines.push(watchLine(await saveReceipt({
+      lines.push(await watchLine(await saveReceipt({
         ...receipt, items: receipt.items.map(i => ({ ...i, category: null })),
         userId: ctx.userId, chatId: String(ctx.chatId ?? ctx.userId), driveFileId: null, manual: true,
       }, { today }), today));
@@ -187,7 +195,7 @@ export async function handleCostcoCommand(ctx, text) {
         const on = word === 'on';
         await setAlertsEnabled(on);
         return await ctx.send(on
-          ? 'Costco alerts are on. I check on Monday and Thursday mornings and only message when there\'s something to claim.'
+          ? 'Costco alerts are on. I check on Mondays and Thursdays at 8 AM and only message when there\'s something to claim.'
           : 'Costco alerts are off. I\'ll keep saving receipts.');
       }
       default: return await ctx.send(HELP);
@@ -227,6 +235,8 @@ async function sendList(ctx) {
   // been added or has expired since.
   await ctx.store.setJSON(LIST_KEY(ctx.userId), { entries });
   lines.unshift(`👀 Watching ${plural(entries.length, 'Costco item')}`);
+  const [next] = checkDays(localToday(), addDays(localToday(), 7));
+  lines.push('', (await alertsEnabled()) ? `Next check: ${fmtDay(next)} at 8 AM` : 'Alerts are off: send COSTCO ALERTS ON');
   lines.push('', 'Fix one: COSTCO FIX 3 price 12.99 · COSTCO REMOVE 3 · more: COSTCO HELP');
 
   // Telegram caps a message at 4096 characters.
@@ -327,7 +337,7 @@ async function setDate(ctx, raw) {
   const undated = (await mine(ctx)).filter(r => !r.purchaseDate || r.dateAssumed).sort((a, b) => a.savedAt.localeCompare(b.savedAt)).pop();
   if (!undated) return ctx.send('No Costco receipt is waiting for a date.');
   const doc = await editReceipt(undated.id, ctx.userId, (d) => ({ ...d, purchaseDate: date, dateAssumed: false, expiresOn: addDays(date, WINDOW_DAYS) }));
-  return ctx.send(doc ? watchLine({ doc, existed: false }, today) : 'No Costco receipt is waiting for a date.');
+  return ctx.send(doc ? await watchLine({ doc, existed: false }, today) : 'No Costco receipt is waiting for a date.');
 }
 
 async function checkNow(ctx) {

@@ -37,6 +37,20 @@ export function fmtDate(iso) {
   return new Date(toMs(iso)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
+/** "Mon, Dec 28" */
+export function fmtDay(iso) {
+  return new Date(toMs(iso)).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+/** The scheduled checks after `today`, up to `until`. Keep in step with costco-watch.mjs. */
+export function checkDays(today, until) {
+  const days = [];
+  for (let d = addDays(today, 1); d <= until; d = addDays(d, 1)) {
+    if ([1, 4].includes(new Date(toMs(d)).getUTCDay())) days.push(d);
+  }
+  return days;
+}
+
 function easter(y) {
   const a = y % 19, b = Math.floor(y / 100), c = y % 100;
   const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
@@ -153,7 +167,7 @@ function matchMultiBuys(products, multiBuys, addsUp) {
     }
     // The reader gave a unit price instead of the line total, or misread a number.
     const units = at(m.unit_price);
-    (units.length ? units : products.keys()).forEach(n => doubtful.add(n));
+    (units.length ? units : products.map((_, n) => n)).forEach(n => doubtful.add(n));
   }
   return { quantities, doubtful };
 }

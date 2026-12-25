@@ -125,7 +125,8 @@ export function recordAlerts(id, updates) {
 /** Alerts stay off until someone turns them on, so the first deploy is silent. */
 export async function alertsEnabled() {
   const snap = await getDb().collection(CONFIG).doc(CONFIG_DOC).get();
-  return snap.exists && snap.data()?.alertsOn === true;
+  // On unless someone sent COSTCO ALERTS OFF.
+  return snap.data()?.alertsOn !== false;
 }
 
 export async function setAlertsEnabled(on) {

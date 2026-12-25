@@ -6,7 +6,8 @@
 
 - **Items are saved when a Costco receipt is logged** (`_costco-bot.mjs`, `_costco-store.mjs`) — item number, quantity, unit price after instant savings, date and warehouse go to a new Firestore collection, `costco_receipts`, one document per receipt. The id is a hash of the receipt, so a double YES or a second photo can't save it twice. UNDO and "Fix a category" keep it in step. When the photo cuts off the date, it assumes the day it was logged and says so; `COSTCO DATE` corrects it.
 - **Scheduled check** (`costco-watch.mjs`, Monday and Thursday 08:00 Pacific) — compares receipts from the last 30 days with Costco's US savings page and with the household's later receipts, and sends one Telegram message with the money back, the claim-by date, and "I claimed it" / "Not a match" buttons. Silent when there is nothing to claim, with one last call within 3 days of a deadline.
-- **Alerts start off.** After deploying, send `COSTCO CHECK` to confirm Costco's page can be read from Cloud Functions, then `COSTCO ALERTS ON`.
+- **Alerts are on by default**; `COSTCO ALERTS OFF` stops them. After deploying, send `COSTCO CHECK` once to confirm Costco's page can be read from Cloud Functions.
+- **Each saved receipt says how long it is watched**: the last day to claim, the next check and the last check.
 - **New commands** — `COSTCO`, `COSTCO ADD` (save past receipts without logging them), `COSTCO FIX`, `REMOVE`, `DATE`, `CHECK`, `ALERTS ON/OFF`, `HELP`.
 - **Receipt extraction** also returns `sold_by_weight` per item, `warehouse`, and the receipt's "2 @ 13.99" lines as `multi_buys`. Code, not the AI, matches those to items by price: on 15 real receipts the AI credited 14 of 132 quantities to the wrong item.
 - **New error codes** CST-001 to CST-003.

@@ -83,7 +83,6 @@ beforeEach(async () => {
   store.data.clear();
   replies = [];
   at('2026-12-10');
-  await say('COSTCO ALERTS ON');
 });
 
 describe('saving a receipt', () => {
@@ -92,6 +91,7 @@ describe('saving a receipt', () => {
     expect(receipts()).toEqual([]);
     await say('YES');
     expect(last()).toContain('👀 Watching 2 items for price drops until Jan 9.');
+    expect(last()).toContain('Next: Mon, Dec 14. Last: Thu, Jan 7.');
     expect(receipts()[0]).toMatchObject({
       status: 'active', userId: USER, chatId: '42', purchaseDate: '2026-12-10', expiresOn: '2027-01-09', warehouse: 'Kirkland #8',
       items: [{ code: '1000001', category: 'Grocery' }, { code: '1000002', lines: [{ qty: 4, each: 9.49, gross: 9.49 }] }],
@@ -222,7 +222,25 @@ describe('the scheduled check', () => {
     h.ok = true;
     expect((await check()).sent).toBe(1);
   });
-  it('sends nothing until alerts are turned on, then sends what it held back', async () => {
+  it('is on without being asked, and says so with the next check', async () => {
+    expect(h.db.docs.has('config/costco')).toBe(false);
+    await say('COSTCO');
+    expect(last()).toContain('Next check: Mon, Dec 28 at 8 AM');
+    expect((await check()).sent).toBe(1);
+  });
+  it('says when alerts are off, or no check is left before the deadline', async () => {
+    await say('COSTCO ADD');
+    await photo({ purchase_date: '2026-11-25' });
+    expect(last()).toContain("until Dec 25.\nThat's before my next check");
+    await photo({ purchase_date: '2026-11-29', total_amount: 50 });
+    expect(last()).toContain('One check left: Mon, Dec 28');
+    await say('COSTCO ALERTS OFF');
+    await photo({ purchase_date: '2026-12-20', total_amount: 51 });
+    expect(last()).toContain('Alerts are off');
+    await say('COSTCO');
+    expect(last()).toContain('Alerts are off');
+  });
+  it('sends nothing while alerts are off, then sends what it held back', async () => {
     await say('COSTCO ALERTS OFF');
     expect(await check()).toMatchObject({ drops: 1, sent: 0, muted: true });
     await say('COSTCO ALERTS ON');
