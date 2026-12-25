@@ -121,10 +121,13 @@ function groupUnits(units) {
  * item before (14 of 132 items on real receipts). So the reader only copies
  * these lines, and arithmetic decides: 3 × 4.99 is the item that cost 14.97.
  *
+ * The reader can also invent such a line. When the receipt adds up (`addsUp`),
+ * the amounts are right, so a line resembling no item is ignored.
+ *
  * @returns quantities: product index → quantity; doubtful: indexes whose
  *          quantity can't be trusted
  */
-function matchMultiBuys(products, multiBuys) {
+function matchMultiBuys(products, multiBuys, addsUp) {
   const cents = (n) => Math.round(n * 100);
   const quantities = new Map();
   const doubtful = new Set();
@@ -135,6 +138,17 @@ function matchMultiBuys(products, multiBuys) {
       quantities.set(matches[0], m.quantity);
       // Two different items at the same total: it could be either one.
       if (new Set(matches.map(n => costcoCode(products[n].code))).size > 1) matches.forEach(n => doubtful.add(n));
+      continue;
+    }
+    if (addsUp) {
+      // The amounts are right, so one of these numbers was misread, or all of it made up.
+      const unit = cents(m.unit_price);
+      products.forEach((p, n) => {
+        const amount = cents(p.amount);
+        const wrongQuantity = amount > unit && amount % unit === 0;
+        const wrongPrice = amount % m.quantity === 0 && nearlySame(String(amount / m.quantity), String(unit));
+        if (!quantities.has(n) && (wrongQuantity || wrongPrice)) doubtful.add(n);
+      });
       continue;
     }
     // The reader gave a unit price instead of the line total, or misread a number.
@@ -155,7 +169,7 @@ function matchMultiBuys(products, multiBuys) {
  * An item is `uncertain` when the price paid cannot be trusted. Those are saved
  * and listed, but never alerted on until someone corrects them.
  */
-export function buildCostcoItems({ items = [], discounts = [], multi_buys: multiBuys = [] } = {}) {
+export function buildCostcoItems({ items = [], discounts = [], multi_buys: multiBuys = [], total_amount: total, tax_amount: tax } = {}) {
   const products = [];
   const savings = [];
   let skipped = 0;
@@ -170,7 +184,10 @@ export function buildCostcoItems({ items = [], discounts = [], multi_buys: multi
     if (amount > 0 && Number.isFinite(amount)) savings.push({ code: costcoCode(d.applies_to_code ?? d.code), amount });
   }
 
-  const { quantities, doubtful } = matchMultiBuys(products, multiBuys);
+  const sum = (list) => list.reduce((t, x) => t + x.amount, 0);
+  const addsUp = typeof tax === 'number' && typeof total === 'number'
+    && Math.abs(sum(products) - sum(savings) + tax - total) < 0.015;
+  const { quantities, doubtful } = matchMultiBuys(products, multiBuys, addsUp);
 
   const byCode = new Map();
   products.forEach((p, n) => {

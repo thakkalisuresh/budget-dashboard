@@ -71,6 +71,16 @@ describe('buildCostcoItems', () => {
     expect(flags([4.99, 5.99], { quantity: 3, unit_price: 4.99 })).toEqual([true, false]);
     expect(flags([7, 8], { quantity: 2, unit_price: 4.99 })).toEqual([true, true]);
   });
+  it('ignores an invented "3 @" line when the receipt adds up without it', () => {
+    // From a real photo: the reader made up "3 @ 2.46".
+    const flags = (amounts, m, total) => buildCostcoItems({ items: amounts.map((a, i) => item(`100000${i}`, a)), multi_buys: [m], tax_amount: 1.58, total_amount: total }).items.map(i => i.uncertain);
+    expect(flags([7.39, 7.49, 15.69], { quantity: 3, unit_price: 2.46 }, 32.15)).toEqual([false, false, false]);
+    // It doesn't add up: any price could be wrong.
+    expect(flags([7.39, 7.49, 15.69], { quantity: 3, unit_price: 2.46 }, 40)).toEqual([true, true, true]);
+    // It adds up, but "2 @ 5.29" was misread: only the eggs are in doubt.
+    expect(flags([10.58, 7.49], { quantity: 3, unit_price: 5.29 }, 19.65)).toEqual([true, false]);
+    expect(flags([10.58, 7.49], { quantity: 2, unit_price: 5.20 }, 19.65)).toEqual([true, false]);
+  });
   it('marks weights, and skips lines without an item number', () => {
     const r = buildCostcoItems({ items: [item('33333', 18.42, { sold_by_weight: true }), item('44444', 7.1), item(null, 3)], multi_buys: [{ quantity: 1.42, unit_price: 5 }] });
     expect(r.items.map(i => i.byWeight)).toEqual([true, true]);
