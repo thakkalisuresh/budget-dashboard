@@ -395,8 +395,14 @@ export const walletWebhook = onRequest(
       try {
         sheetId = await getCurrentMonthSheetId(monthName);
       } catch (e) {
-        res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
-        return;
+        if (e.message?.includes('No sheet found for month')) {
+          res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
+          return;
+        }
+        // Google refused the lookup, so the month may well exist. Carry on without
+        // an id: appendExpense looks it up again, and a refusal there is held.
+        console.warn('wallet-webhook: month lookup refused, will retry at the write', e.message);
+        sheetId = null;
       }
     }
 
@@ -476,7 +482,7 @@ export const walletWebhook = onRequest(
     let history = [];
     try {
       const [current, previous] = await withTimeout(Promise.all([
-        getRecentExpenses(sheetId, 100).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
+        sheetId && getRecentExpenses(sheetId, 100).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
         getPreviousMonthRows(monthName),
       ]), HISTORY_READ_MS);
       recentRows = current;
@@ -697,7 +703,7 @@ export const walletWebhook = onRequest(
     // gets resolved. Wrapped separately so a failed check can't stop the write.
     let dupNotice = null;
     try {
-      const recent = recentRows ?? await getRecentExpenses(sheetId, 100);
+      const recent = recentRows ?? (sheetId ? await getRecentExpenses(sheetId, 100) : []);
       const dups = findDuplicates(
         recent.map(e => ({ vendor: e.vendor, amount: e.amount, date: e.txDate || e.timestamp, category: e.category })),
         { vendor, amount, date: txDate }

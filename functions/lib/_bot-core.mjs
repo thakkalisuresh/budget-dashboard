@@ -1367,7 +1367,7 @@ async function handleCategoryPick(ctx, text) {
   }
 
   try {
-    const { uuid } = await appendExpense({
+    const { uuid, sheetId } = await appendExpense({
       category,
       vendor: pending.vendor,
       amount: pending.amount,
@@ -1380,7 +1380,7 @@ async function handleCategoryPick(ctx, text) {
     await store.delete(key);
     await store.setJSON(`lastlog:${userId}`, {
       uuid, category, vendor: pending.vendor, amount: pending.amount,
-      sheetId: pending.sheetId, monthName: pending.monthName,
+      sheetId, monthName: pending.monthName,
       loggedAt: new Date().toISOString(),
     });
     console.log(`bot-core: CATFIX logged ${pending.vendor} $${pending.amount} as ${category} for ${userId}`);
@@ -1410,7 +1410,7 @@ async function handleAmountReply(ctx, holds, amount) {
     if (r.logged) {
       await store.setJSON(`lastlog:${userId}`, {
         uuid: r.uuid, category: r.category, vendor: blob.vendor, amount,
-        sheetId: blob.sheetId, monthName: blob.monthName,
+        sheetId: r.sheetId, monthName: blob.monthName,
         loggedAt: new Date().toISOString(),
       });
       await ctx.send(`Logged ${blob.vendor} · $${amount.toFixed(2)} as ${r.category}.`);
@@ -1466,7 +1466,7 @@ async function handleDuplicateLog(ctx, text) {
   }
 
   try {
-    const { uuid } = await appendExpense({
+    const { uuid, sheetId } = await appendExpense({
       category: pending.category,
       vendor: pending.vendor,
       amount: pending.amount,
@@ -1480,7 +1480,7 @@ async function handleDuplicateLog(ctx, text) {
     if (claim.token) await store.settleClaim(claimKey, claim.token).catch(() => {});
     await store.setJSON(`lastlog:${userId}`, {
       uuid, category: pending.category, vendor: pending.vendor, amount: pending.amount,
-      sheetId: pending.sheetId, monthName: pending.monthName,
+      sheetId, monthName: pending.monthName,
       loggedAt: new Date().toISOString(),
     });
     console.log(`bot-core: DUPLOG logged ${pending.vendor} $${pending.amount} as ${pending.category} for ${userId}`);

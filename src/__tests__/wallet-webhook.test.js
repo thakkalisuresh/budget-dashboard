@@ -273,7 +273,7 @@ describe('wallet-webhook — validation', () => {
   });
 
   it('422 month_not_found when the month sheet cannot be resolved', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('no such tab'));
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: May 2026'));
     const res = await call(req({ body: { ...validBody, sheetId: undefined } }));
     expect(res.status).toBe(422);
     expect(res.json.error).toBe('month_not_found');
@@ -1050,7 +1050,7 @@ describe('wallet-webhook — message on every JSON branch + rounding', () => {
   });
 
   it('422 (sheet resolution) names the transaction month', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('none'));
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2026'));
     const res = await call(req({ body: { ...body, sheetId: undefined } }));
     expect(res.status).toBe(422);
     expect(res.json).toEqual({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName: 'September 2026',
@@ -1918,6 +1918,28 @@ describe('wallet-webhook — holding a charge Google refuses to save', () => {
     expect(next.status).toBe(200);
     expect(next.json.held).toBeUndefined();
     expect(heldKeys()).toHaveLength(1);
+  });
+
+  describe('when Google refuses the month lookup', () => {
+    const noSheet = { ...tap, sheetId: undefined };
+    const refuseLookup = () => sheetIdMock.mockRejectedValue(new Error('Sheets API (429): Quota exceeded'));
+
+    it('still saves the charge if the write itself gets through', async () => {
+      refuseLookup();
+      const res = await call(req({ body: noSheet }));
+      expect(res.status).toBe(200);
+      expect(res.json.category).toBe('Grocery');
+      expect(appendMock.mock.calls[0][0]).toMatchObject({ amount: 37.4, monthName: 'December 2026' });
+      expect(recentMock).not.toHaveBeenCalled(); // no sheet to read yet
+    });
+
+    it('holds the charge if the write is refused too', async () => {
+      refuseLookup();
+      refuse();
+      const res = await call(req({ body: noSheet }));
+      expect(res.json).toMatchObject({ ok: true, held: true });
+      expect(splitStore.data.get(heldKeys()[0])).toMatchObject({ amount: 37.4, monthName: 'December 2026' });
+    });
   });
 
   it('an unknown category can never succeed, so it is not held', async () => {

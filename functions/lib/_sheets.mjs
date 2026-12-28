@@ -101,10 +101,14 @@ export async function getCurrentMonthSheetId(monthName) {
   throw new Error(`No sheet found for month: ${target}`);
 }
 
-/** Pass `uuid` to make a retry safe: a uuid already in the sheet is not written again. */
+/**
+ * Pass `uuid` to make a retry safe: a uuid already in the sheet is not written again.
+ * Without a `sheetId` (the caller's own lookup was refused) it is looked up from `monthName`.
+ */
 export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '', uuid = generateUUID(amount) }) {
   const config = SHEET_MAP[category];
   if (!config) throw new Error(`Unknown category: ${category}`);
+  sheetId = sheetId || await getCurrentMonthSheetId(monthName);
   const channelLabel = channel === 'telegram' ? 'Telegram' : 'WhatsApp';
 
   const now = new Date();
@@ -130,7 +134,7 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
   const dataRange = encodeURIComponent(`'${config.sheet}'!A:H`);
   const rowsData  = await sheetsRequest(sheetId, `/values/${dataRange}?valueRenderOption=FORMULA`);
   const rows      = rowsData.values || [];
-  if (rows.some(r => r?.includes(uuid))) return { uuid, row };
+  if (rows.some(r => r?.includes(uuid))) return { uuid, row, sheetId };
   let lastDataIdx = 0;
   for (let i = rows.length - 1; i >= 1; i--) {
     const r = rows[i];
@@ -157,7 +161,7 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
     bookingMethod,
   });
 
-  return { uuid, row };
+  return { uuid, row, sheetId };
 }
 
 async function appendHistory(sheetId, { action, category, vendor, amount, uuid, txDate, details, paymentMethod, channel = 'whatsapp', bookingMethod = '' }) {

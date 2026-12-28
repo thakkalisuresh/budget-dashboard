@@ -60,7 +60,7 @@ Every response body includes a one-line `message` (an emoji-led sentence) meant 
 | `405` | — | Not a POST. |
 | `422 SHT-002 month_not_found` | ⚠️ | No month sheet for the resolved month. Create the month in the dashboard first. |
 | `502 WAL-008 currency_conversion_failed` | ⚠️ | A non-USD charge whose exchange rate could not be looked up (or whose currency code is unknown). **Not logged**; the primary gets a Telegram note. See *Foreign currency*. |
-| `200 held: true` | ⏳ | Google refused the sheet write, so the charge is held as `write_pending:<uuid>` (reported as `WAL-009`). It is saved after the next wallet charge that writes successfully, or by the 08:00 job, which also sends a Telegram reminder while any charge is still refused. Nothing to re-enter. |
+| `200 held: true` | ⏳ | Google refused the sheet write, so the charge is held as `write_pending:<uuid>` (reported as `WAL-009`). It is saved after the next wallet charge that writes successfully, or by the 08:00 job, which also sends a Telegram reminder while any charge is still refused. A refused month lookup (Google error, not a missing month) is treated the same way: the write looks the sheet up again, and is held if that is refused too. Nothing to re-enter. |
 | `500 WAL-002` | ❌ | The sheet write failed and the charge could not be held either (the one error worth alerting on — the charge is otherwise lost). |
 
 The `message` copy lives in `functions/lib/_wallet-messages.mjs`.

@@ -154,6 +154,17 @@ describe('appendExpense', () => {
     expect(mockFetch.mock.calls.filter(c => ['PUT', 'POST'].includes(c[1]?.method) && !c[0].includes('oauth2'))).toHaveLength(0);
   });
 
+  it('looks the sheet up by month when the caller has no sheetId, and returns it', async () => {
+    mockTokenThenApi(
+      jsonResponse({ values: [['March 2027', 'sheet-mar']] }),
+      colAHeader, jsonResponse({ updatedRows: 1 }), jsonResponse({})
+    );
+    const r = await appendExpense({ category: 'Grocery', vendor: 'Safeway', amount: 10.49, txDate: '2027-03-02', monthName: 'March 2027' });
+    expect(r.sheetId).toBe('sheet-mar');
+    const calls = mockFetch.mock.calls.filter(c => !c[0].includes('oauth2'));
+    expect(calls.slice(1).every(c => c[0].includes('/sheet-mar/'))).toBe(true);
+  });
+
   it('sanitizes vendor name before appending', async () => {
     mockTokenThenApi(
       colAHeader,
