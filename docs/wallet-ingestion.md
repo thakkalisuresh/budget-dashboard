@@ -60,7 +60,8 @@ Every response body includes a one-line `message` (an emoji-led sentence) meant 
 | `405` | — | Not a POST. |
 | `422 SHT-002 month_not_found` | ⚠️ | No month sheet for the resolved month. Create the month in the dashboard first. |
 | `502 WAL-008 currency_conversion_failed` | ⚠️ | A non-USD charge whose exchange rate could not be looked up (or whose currency code is unknown). **Not logged**; the primary gets a Telegram note. See *Foreign currency*. |
-| `500 WAL-002` | ❌ | The charge parsed but the sheet write failed (the one error worth alerting on — the charge is otherwise lost). |
+| `200 held: true` | ⏳ | Google refused the sheet write, so the charge is held as `write_pending:<uuid>` (reported as `WAL-009`). It is saved after the next wallet charge that writes successfully, or by the 08:00 job, which also sends a Telegram reminder while any charge is still refused. A refused month lookup (Google error, not a missing month) is treated the same way: the write looks the sheet up again, and is held if that is refused too. Nothing to re-enter. |
+| `500 WAL-002` | ❌ | The sheet write failed and the charge could not be held either (the one error worth alerting on — the charge is otherwise lost). |
 
 The `message` copy lives in `functions/lib/_wallet-messages.mjs`.
 
@@ -164,4 +165,4 @@ If the heartbeat write fails it is reported as `WAL-006`; a step of the 08:00 jo
 
 ## Error codes
 
-`WAL-001` rejected request · `WAL-002` sheet write failed (charge lost) · `WAL-003` raw-text parse failed · `WAL-004` vendor skipped by rule · `WAL-005` duplicate guard unavailable (fails open) · `WAL-006` heartbeat write failed · `WAL-007` daily-job step failed · `LLM-004` Groq model unavailable. Definitions and fixes: `functions/lib/_error-codes.mjs`.
+`WAL-001` rejected request · `WAL-002` sheet write failed and not held (charge lost) · `WAL-003` raw-text parse failed · `WAL-004` vendor skipped by rule · `WAL-005` duplicate guard unavailable (fails open) · `WAL-006` heartbeat write failed · `WAL-007` daily-job step failed · `WAL-009` charge held for retry · `LLM-004` Groq model unavailable. Definitions and fixes: `functions/lib/_error-codes.mjs`.

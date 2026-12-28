@@ -67,7 +67,7 @@ const hold = (id, over = {}) => {
 beforeEach(() => {
   mockStore.data.clear();
   vi.clearAllMocks();
-  appendExpense.mockResolvedValue({ uuid: 'tx_1' });
+  appendExpense.mockResolvedValue({ uuid: 'tx_1', sheetId: 'sheet-written' });
   getRecentExpenses.mockResolvedValue([]);
   getUserSettingsByEmail.mockResolvedValue({});
 });
@@ -117,7 +117,7 @@ describe('replying with the amount', () => {
     });
     expect(mockStore.data.has(`amount_pending:${USER}:aaaa1111`)).toBe(false);
     expect(ctx.sent.at(-1).text).toBe('Logged Costco Gas · $52.18 as Car Payments.');
-    expect(mockStore.data.get(`lastlog:${USER}`)).toMatchObject({ uuid: 'tx_1', amount: 52.18 });
+    expect(mockStore.data.get(`lastlog:${USER}`)).toMatchObject({ uuid: 'tx_1', amount: 52.18, sheetId: 'sheet-written' }); // what UNDO reads
   });
 
   it('hands an unsettled category to the usual CATFIX prompt, with the amount filled in', async () => {

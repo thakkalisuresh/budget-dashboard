@@ -1063,7 +1063,7 @@ describe('telegram webhook — DUPLOG log-it-anyway', () => {
     expect(expenseWrites()).toBe(1);
     expect(lastSend()).toBe('Logged Safeway · $11.46 as Grocery.');
     expect(mockStore.data.has(key)).toBe(false);
-    expect(mockStore.data.get(`lastlog:${userId}`)).toMatchObject({ vendor: 'Safeway', category: 'Grocery' });
+    expect(mockStore.data.get(`lastlog:${userId}`)).toMatchObject({ vendor: 'Safeway', category: 'Grocery', sheetId: blob().sheetId });
   });
 
   it('is not blocked by a live cross-phone card claim for the same charge', async () => {

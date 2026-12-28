@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { digestSend, nudgeMock, heartMock, primaryMock, colGet } = vi.hoisted(() => ({
+const { digestSend, nudgeMock, heartMock, primaryMock, colGet, heldMock } = vi.hoisted(() => ({
+  heldMock: vi.fn(async () => ({ saved: 0, stillHeld: 0 })),
   digestSend: vi.fn(async () => ({ ok: true })),
   nudgeMock: vi.fn(async () => ({ nudged: 0 })),
   heartMock: vi.fn(async () => ({ alerted: 0 })),
@@ -22,6 +23,8 @@ vi.mock('../../functions/lib/_household.mjs', () => ({
   getPrimaryEmail: primaryMock,
   resolvePromptChatId: async (e) => ({ 'p@example.com': '111', 'first@example.com': '222' })[e] || null,
 }));
+vi.mock('../../functions/lib/_held-writes.mjs', () => ({ retryHeldWrites: heldMock }));
+vi.mock('../../functions/lib/bot-store.mjs', () => ({ createBotStore: () => 'store' }));
 vi.mock('../../functions/lib/_parked-nudge.mjs', () => ({ runParkedNudge: nudgeMock }));
 vi.mock('../../functions/lib/_wallet-activity.mjs', () => ({ runHeartbeat: heartMock }));
 vi.mock('../../functions/lib/_error-log.mjs', async () => ({
@@ -85,6 +88,20 @@ describe('daily run', () => {
     await expect(errorDigest()).resolves.toBeUndefined();
     expect(nudgeMock).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  it('retries held charges and reports any still stuck', async () => {
+    await runDailyChecks({ now: NOW });
+    expect(heldMock).toHaveBeenCalledWith('store', { chatId: '111', limit: 20, reportStuck: true });
+  });
+
+  it('a throwing held-charge retry does not stop the nudge or the heartbeat', async () => {
+    heldMock.mockRejectedValueOnce(new Error('held boom'));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await runDailyChecks({ now: NOW });
+    expect(nudgeMock).toHaveBeenCalled();
+    expect(heartMock).toHaveBeenCalled();
+    err.mockRestore();
   });
 
   it('a throwing nudge does not stop the heartbeat or the digest', async () => {

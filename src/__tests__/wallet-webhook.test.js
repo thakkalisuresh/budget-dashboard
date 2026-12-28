@@ -29,7 +29,11 @@ const { activityMock, extractMock, appendMock, sheetIdMock, webpushSend, getSett
   splitStore: {
     data: new Map(),
     get(key) { return Promise.resolve(this.data.get(key) || null); },
-    setJSON(key, value) { this.data.set(key, value); return Promise.resolve(); },
+    failHold: false,
+    setJSON(key, value) {
+      if (this.failHold && key.startsWith('write_pending:')) return Promise.reject(new Error('firestore down'));
+      this.data.set(key, value); return Promise.resolve();
+    },
     delete(key) { this.data.delete(key); return Promise.resolve(); },
     list({ prefix }) {
       const blobs = [];
@@ -37,7 +41,7 @@ const { activityMock, extractMock, appendMock, sheetIdMock, webpushSend, getSett
       return Promise.resolve({ blobs });
     },
   },
-  ctl: { pushDoc: null, deleted: false, household: null, householdThrows: false },
+  ctl: { pushDoc: null, deleted: false, household: null, householdThrows: false, uuid: 0 },
 }));
 
 vi.mock('../../functions/lib/_extraction.mjs', () => ({
@@ -48,6 +52,7 @@ vi.mock('../../functions/lib/_extraction.mjs', () => ({
 vi.mock('../../functions/lib/_currency.mjs', () => ({ convertToUSD: (...args) => convertMock(...args) }));
 vi.mock('../../functions/lib/_sheets.mjs', () => ({
   appendExpense: appendMock,
+  generateUUID: (amount) => `tx_${Math.round(amount * 100)}_test${++ctl.uuid}`,
   getCurrentMonthSheetId: sheetIdMock,
   // Required by the duplicate check. Its absence made every wallet test throw
   // inside that check, get swallowed as non-fatal, and silently skip the
@@ -158,6 +163,7 @@ beforeEach(() => {
     return { amount: Math.round((amount / rate) * 100) / 100, rate, original: amount, originalCurrency: currency };
   });
   splitStore.data.clear();
+  splitStore.failHold = false;
   fakeDb.docs.clear();
   fakeDb.state.failTransactions = false;
   ctl.pushDoc = null;
@@ -267,7 +273,7 @@ describe('wallet-webhook — validation', () => {
   });
 
   it('422 month_not_found when the month sheet cannot be resolved', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('no such tab'));
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: May 2026'));
     const res = await call(req({ body: { ...validBody, sheetId: undefined } }));
     expect(res.status).toBe(422);
     expect(res.json.error).toBe('month_not_found');
@@ -322,7 +328,8 @@ describe('wallet-webhook — categorization & write', () => {
     expect(res.json).toMatchObject({ ok: false, error: 'month_not_found', monthName: 'May 2026' });
   });
 
-  it('500 on any other append failure', async () => {
+  it('500 when the write fails and the charge cannot be held either', async () => {
+    splitStore.failHold = true;
     appendMock.mockRejectedValue(new Error('Sheets API 503'));
     const res = await call(req({ body: validBody }));
     expect(res.status).toBe(500);
@@ -767,8 +774,8 @@ describe('wallet-webhook — duplicate detection', () => {
     appendMock.mockRejectedValue(new Error('sheet locked'));
     const res = await call(req({ body: validBody }));
 
-    expect(res.status).toBe(500);
-    expect(telegramSend).not.toHaveBeenCalled();
+    expect(res.json.held).toBe(true);
+    expect(telegramSend.mock.calls.some(([, t]) => t.includes('Possible duplicate'))).toBe(false);
   });
 
   it('stays quiet when nothing matches', async () => {
@@ -1043,7 +1050,7 @@ describe('wallet-webhook — message on every JSON branch + rounding', () => {
   });
 
   it('422 (sheet resolution) names the transaction month', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('none'));
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2026'));
     const res = await call(req({ body: { ...body, sheetId: undefined } }));
     expect(res.status).toBe(422);
     expect(res.json).toEqual({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName: 'September 2026',
@@ -1058,6 +1065,7 @@ describe('wallet-webhook — message on every JSON branch + rounding', () => {
   });
 
   it('500 write failure: message says NOT logged with the rounded amount', async () => {
+    splitStore.failHold = true;
     appendMock.mockRejectedValue(new Error('boom'));
     const res = await call(req({ body }));
     expect(res.status).toBe(500);
@@ -1243,7 +1251,8 @@ describe('wallet-webhook — duplicate-source guard', () => {
     expect(results.filter(r => r.json.category === 'Grocery')).toHaveLength(1);
   });
 
-  it('a failed write RELEASES the claim so a retry / second source can still log', async () => {
+  it('a lost write (could not be held) RELEASES the claim so a retry / second source can still log', async () => {
+    splitStore.failHold = true;
     appendMock.mockRejectedValueOnce(new Error('sheets down'));
     const first = await call(req({ body }));
     expect(first.status).toBe(500);
@@ -1365,7 +1374,8 @@ describe('wallet-webhook — duplicate-source guard', () => {
       expect(guardKeys().filter(k => k.startsWith('wdup-card:'))).toHaveLength(1);
     });
 
-    it('a failed write (500) releases BOTH claims so her SMS can still log', async () => {
+    it('a lost write (500) releases BOTH claims so her SMS can still log', async () => {
+      splitStore.failHold = true;
       appendMock.mockRejectedValueOnce(new Error('sheets down'));
       expect((await call(req({ body: tap }))).status).toBe(500);
       expect(guardKeys()).toHaveLength(0);
@@ -1858,5 +1868,84 @@ describe('wallet-webhook — rejected automation key is reported', () => {
     const res = await call(req({ key: 'nope', body: {} }));
     expect(res.status).toBe(401);
     expect(reportErrorMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('wallet-webhook — holding a charge Google refuses to save', () => {
+  const heldKeys = () => [...splitStore.data.keys()].filter(k => k.startsWith('write_pending:'));
+  const tap = { ...validBody, merchant: "Trader Joe's", amount: '37.40', sheetId: 'sheet-dec', date: '2026-12-26' };
+  const refuse = () => appendMock.mockRejectedValueOnce(new Error('Sheets API (403): The caller does not have permission'));
+  beforeEach(() => extractMock.mockResolvedValue({ ok: true, data: { reward_category: 'Grocery', store_name: "Trader Joe's" } }));
+
+  it('holds it, tells the phone it is not lost, and reports WAL-009 rather than WAL-002', async () => {
+    refuse();
+    const res = await call(req({ body: tap }));
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ ok: true, held: true, vendor: "Trader Joe's", amount: 37.4 });
+    expect(res.json.message).toMatch(/held/i);
+    const uuid = appendMock.mock.calls[0][0].uuid;
+    expect(splitStore.data.get(`write_pending:${uuid}`)).toMatchObject({
+      uuid, vendor: "Trader Joe's", amount: 37.4, category: 'Grocery', txDate: '2026-12-26', sheetId: 'sheet-dec', monthName: 'December 2026',
+    });
+    expect(reportErrorMock.mock.calls.map(c => c[0])).toContain('WAL-009');
+    expect(reportErrorMock.mock.calls.map(c => c[0])).not.toContain('WAL-002');
+  });
+
+  it('a second source for a held charge is skipped, not held twice', async () => {
+    refuse();
+    await call(req({ body: tap }));
+    const second = await call(req({ body: { ...tap, source: 'sms' } }));
+    expect(second.json.reason).toBe('duplicate_recent');
+    expect(heldKeys()).toHaveLength(1);
+  });
+
+  it('the next charge that saves also saves the held one, with the same uuid', async () => {
+    refuse();
+    await call(req({ body: tap }));
+    const uuid = appendMock.mock.calls[0][0].uuid;
+    const next = await call(req({ body: { ...tap, amount: '10.49' } }));
+    expect(next.json.category).toBe('Grocery');
+    expect(appendMock.mock.calls.at(-1)[0]).toMatchObject({ uuid, amount: 37.4 });
+    expect(heldKeys()).toHaveLength(0);
+  });
+
+  it('a failing retry does not affect the charge that just saved', async () => {
+    refuse();
+    await call(req({ body: tap }));
+    appendMock.mockResolvedValueOnce(undefined);
+    refuse();
+    const next = await call(req({ body: { ...tap, amount: '10.49' } }));
+    expect(next.status).toBe(200);
+    expect(next.json.held).toBeUndefined();
+    expect(heldKeys()).toHaveLength(1);
+  });
+
+  describe('when Google refuses the month lookup', () => {
+    const noSheet = { ...tap, sheetId: undefined };
+    const refuseLookup = () => sheetIdMock.mockRejectedValue(new Error('Sheets API (429): Quota exceeded'));
+
+    it('still saves the charge if the write itself gets through', async () => {
+      refuseLookup();
+      const res = await call(req({ body: noSheet }));
+      expect(res.status).toBe(200);
+      expect(res.json.category).toBe('Grocery');
+      expect(appendMock.mock.calls[0][0]).toMatchObject({ amount: 37.4, monthName: 'December 2026' });
+      expect(recentMock).not.toHaveBeenCalled(); // no sheet to read yet
+    });
+
+    it('holds the charge if the write is refused too', async () => {
+      refuseLookup();
+      refuse();
+      const res = await call(req({ body: noSheet }));
+      expect(res.json).toMatchObject({ ok: true, held: true });
+      expect(splitStore.data.get(heldKeys()[0])).toMatchObject({ amount: 37.4, monthName: 'December 2026' });
+    });
+  });
+
+  it('an unknown category can never succeed, so it is not held', async () => {
+    appendMock.mockRejectedValueOnce(new Error('Unknown category: Pets'));
+    const res = await call(req({ body: tap }));
+    expect(res.status).toBe(500);
+    expect(heldKeys()).toHaveLength(0);
   });
 });
