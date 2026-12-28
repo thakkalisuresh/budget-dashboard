@@ -116,7 +116,7 @@ export async function completeAmountPending({ store, chatId, key, blob, amount, 
     return { logged: false, category: decision.category };
   }
 
-  const { uuid } = await appendExpense({
+  const { uuid, sheetId } = await appendExpense({
     category: decision.category,
     vendor: blob.vendor,
     amount,
@@ -127,7 +127,7 @@ export async function completeAmountPending({ store, chatId, key, blob, amount, 
     channel: 'wallet',
   });
   await store.delete(key);
-  return { logged: true, category: decision.category, uuid };
+  return { logged: true, category: decision.category, uuid, sheetId };
 }
 
 export { isFuelVendor };

@@ -3,7 +3,7 @@
 > **Generated file — do not edit by hand.**
 > Source of truth: `functions/lib/_error-codes.mjs`. Regenerate with `npm run errdoc`.
 
-71 codes across 15 domains.
+72 codes across 15 domains.
 
 Codes appear wherever the failure surfaces: in the bot's reply, on the
 dashboard crash screen, in the wallet webhook response body, in Cloud Logging,
@@ -83,6 +83,7 @@ and in the daily Telegram digest.
 | [`WAL-006`](#wal-006) | degraded | Wallet heartbeat write failed |
 | [`WAL-007`](#wal-007) | degraded | Daily digest step failed |
 | [`WAL-008`](#wal-008) | degraded | Foreign-currency charge not converted |
+| [`WAL-009`](#wal-009) | degraded | Wallet charge held for retry |
 | [`FX-001`](#fx-001) | degraded | Currency conversion failed |
 | [`FX-002`](#fx-002) | degraded | Unknown currency |
 | [`WEB-001`](#web-001) | fatal | Dashboard render crashed |
@@ -552,7 +553,7 @@ and in the daily Telegram digest.
 
 **Wallet transaction write failed** · `fatal`
 
-**Why it happens.** The charge arrived but could not be written to the sheet. It is LOST unless re-entered.
+**Why it happens.** The charge arrived but could not be written to the sheet, and could not be held for a retry either. It is LOST unless re-entered.
 
 **What to do.** Add it manually. This is the most important error in the system to act on.
 
@@ -603,6 +604,14 @@ and in the daily Telegram digest.
 **Why it happens.** A wallet notification in a non-USD currency (for example €16.00) arrived, but the exchange rate could not be looked up or the currency code is unknown. The charge was NOT logged and no duplicate-guard claim was taken; the phone banner and the household primary's Telegram both say so.
 
 **What to do.** Add the charge by hand (the card issuer's app notification, in USD, is the exact amount). If it repeats for a normal currency, check that open.er-api.com is reachable.
+
+### WAL-009
+
+**Wallet charge held for retry** · `degraded`
+
+**Why it happens.** Google Sheets refused to save the charge, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.
+
+**What to do.** Nothing to re-enter. If it keeps happening, the usual cause of a 403 is full Google storage on the sheet owner's account: one.google.com/storage.
 
 ## FX — Currency conversion
 

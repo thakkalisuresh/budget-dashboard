@@ -11,16 +11,17 @@ import crypto from 'node:crypto';
 import { extractTransactionText, CATEGORIES } from './lib/_extraction.mjs';
 import { resolveCategory } from './lib/_categorize.mjs';
 import { findDuplicates } from './lib/_duplicate-match.mjs';
-import { appendExpense, getCurrentMonthSheetId, getUserSettingsByEmail, getRecentExpenses } from './lib/_sheets.mjs';
+import { appendExpense, generateUUID, getCurrentMonthSheetId, getUserSettingsByEmail, getRecentExpenses } from './lib/_sheets.mjs';
 import { getDb } from './lib/firestore.mjs';
 import { createBotStore } from './lib/bot-store.mjs';
+import { holdWrite, retryHeldWrites } from './lib/_held-writes.mjs';
 import { sendMessage, kbCategoryConfirm } from './lib/_telegram.mjs';
 import { resolvePromptChatId } from './lib/_household.mjs';
 import {
   msgWritten, msgWrittenDuplicate, msgNeedsCategory, msgSplitParked, msgUnreadable,
   msgNoSheet, msgWriteFailed, msgVendorDisabled, msgUnauthorized, tgCategoryPrompt,
   msgDuplicateSkipped, tgDuplicateNote, msgConvertFailed, tgConvertFailed, fxNote,
-  msgAmountPending, tgAmountPrompt,
+  msgAmountPending, tgAmountPrompt, msgHeld,
 } from './lib/_wallet-messages.mjs';
 import { matchesSplitVendor } from './lib/_item-categorizer.mjs';
 import { isFuelVendor } from './lib/_categorize.mjs';
@@ -394,8 +395,14 @@ export const walletWebhook = onRequest(
       try {
         sheetId = await getCurrentMonthSheetId(monthName);
       } catch (e) {
-        res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
-        return;
+        if (e.message?.includes('No sheet found for month')) {
+          res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
+          return;
+        }
+        // Google refused the lookup, so the month may well exist. Carry on without
+        // an id: appendExpense looks it up again, and a refusal there is held.
+        console.warn('wallet-webhook: month lookup refused, will retry at the write', e.message);
+        sheetId = null;
       }
     }
 
@@ -475,7 +482,7 @@ export const walletWebhook = onRequest(
     let history = [];
     try {
       const [current, previous] = await withTimeout(Promise.all([
-        getRecentExpenses(sheetId, 100).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
+        sheetId && getRecentExpenses(sheetId, 100).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
         getPreviousMonthRows(monthName),
       ]), HISTORY_READ_MS);
       recentRows = current;
@@ -696,7 +703,7 @@ export const walletWebhook = onRequest(
     // gets resolved. Wrapped separately so a failed check can't stop the write.
     let dupNotice = null;
     try {
-      const recent = recentRows ?? await getRecentExpenses(sheetId, 100);
+      const recent = recentRows ?? (sheetId ? await getRecentExpenses(sheetId, 100) : []);
       const dups = findDuplicates(
         recent.map(e => ({ vendor: e.vendor, amount: e.amount, date: e.txDate || e.timestamp, category: e.category })),
         { vendor, amount, date: txDate }
@@ -716,18 +723,36 @@ export const walletWebhook = onRequest(
     }
 
     trail(`category ${category}`);
+    const charge = {
+      uuid: generateUUID(amount),
+      category,
+      vendor,
+      amount,
+      txDate,
+      sheetId,
+      monthName,
+      paymentMethod: card ?? '',
+      channel: 'wallet',
+    };
     try {
-      await appendExpense({
-        category,
-        vendor,
-        amount,
-        txDate,
-        sheetId,
-        monthName,
-        paymentMethod: card ?? '',
-        channel: 'wallet',
-      });
+      await appendExpense(charge);
     } catch (e) {
+      // Hold it for a retry, unless no retry could ever succeed.
+      if (!/No sheet found for month|Unknown category/.test(e.message || '')) {
+        let held = false;
+        try {
+          await holdWrite(createBotStore(getDb()), charge, { chatId: await resolvePromptChatId(email) });
+          held = true;
+        } catch (holdError) {
+          console.error('wallet-webhook: could not hold the charge', holdError?.message);
+        }
+        if (held) {
+          await settle(); // it will be logged, so a second source must not add it again
+          await reportError('WAL-009', e, { vendor, amount, category, monthName, source });
+          res.status(200).json({ ok: true, held: true, vendor, amount, message: msgHeld({ amount, vendor }) });
+          return;
+        }
+      }
       // Nothing was written: free the claim so a retry / second source can log.
       await release();
       if (e.message?.includes('No sheet found for month')) {
@@ -742,6 +767,13 @@ export const walletWebhook = onRequest(
     }
 
     await settle();
+
+    // Google is accepting writes, so save anything held from an earlier refusal.
+    try {
+      await retryHeldWrites(createBotStore(getDb()), { chatId: await resolvePromptChatId(email) });
+    } catch (e) {
+      console.warn('wallet-webhook: held-charge retry failed (08:00 job will retry)', e?.message);
+    }
 
     // Only after the write succeeded — warning about a charge that never
     // landed would be worse than not warning at all.
