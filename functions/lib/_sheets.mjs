@@ -43,7 +43,7 @@ const SHEET_MAP = {
   'Wi-Fi':         { sheet: 'Wi-Fi' },
 };
 
-function generateUUID(amount) {
+export function generateUUID(amount) {
   const cents  = Math.round(Math.abs(amount) * 100);
   const random = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
   return `tx_${cents}_${random}`;
@@ -101,7 +101,8 @@ export async function getCurrentMonthSheetId(monthName) {
   throw new Error(`No sheet found for month: ${target}`);
 }
 
-export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '' }) {
+/** Pass `uuid` to make a retry safe: a uuid already in the sheet is not written again. */
+export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '', uuid = generateUUID(amount) }) {
   const config = SHEET_MAP[category];
   if (!config) throw new Error(`Unknown category: ${category}`);
   const channelLabel = channel === 'telegram' ? 'Telegram' : 'WhatsApp';
@@ -115,7 +116,6 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
     : now.getFullYear();
 
   const dateVal = txDate || now.toISOString().slice(0, 10);
-  const uuid    = generateUUID(amount);
 
   // V2 schema: Travel/Holiday get 8 cols (col G = bookingMethod, col H = uuid);
   // all other categories get 7 cols (col G = uuid). UUID is always last.
@@ -130,6 +130,7 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
   const dataRange = encodeURIComponent(`'${config.sheet}'!A:H`);
   const rowsData  = await sheetsRequest(sheetId, `/values/${dataRange}?valueRenderOption=FORMULA`);
   const rows      = rowsData.values || [];
+  if (rows.some(r => r?.includes(uuid))) return { uuid, row };
   let lastDataIdx = 0;
   for (let i = rows.length - 1; i >= 1; i--) {
     const r = rows[i];

@@ -20,6 +20,8 @@ import { sendMessage, resolveTelegramChatId } from './lib/_telegram.mjs';
 import { ERROR_COLLECTION, RETENTION_DAYS, groupErrors, buildDigest, reportError } from './lib/_error-log.mjs';
 import { getPrimaryEmail, resolvePromptChatId } from './lib/_household.mjs';
 import { runParkedNudge } from './lib/_parked-nudge.mjs';
+import { createBotStore } from './lib/bot-store.mjs';
+import { retryHeldWrites } from './lib/_held-writes.mjs';
 import { runHeartbeat } from './lib/_wallet-activity.mjs';
 import { TELEGRAM_BOT_TOKEN, TELEGRAM_EMAIL_MAP, ALLOWED_EMAILS, SHEETS_DRIVE_SECRETS } from './lib/secrets.mjs';
 
@@ -102,9 +104,9 @@ async function pruneOldErrors(col, now) {
 }
 
 /**
- * Everything the 08:00 job does. This one scheduled function carries three
+ * Everything the 08:00 job does. This one scheduled function carries four
  * independent duties because the project has no spare Cloud Scheduler slot:
- * the error digest, the parked-charge nudge and the wallet heartbeat. Each runs
+ * the error digest, the held-charge retry, the parked-charge nudge and the wallet heartbeat. Each runs
  * in its own try/catch so one failing never blocks the others, and none of them
  * depends on there being errors (silence still means nothing broke).
  *
@@ -134,6 +136,7 @@ export async function runDailyChecks({ now = new Date() } = {}) {
   };
 
   await step('digest', () => runErrorDigest({ email, now }));
+  await step('held', () => retryHeldWrites(createBotStore(getDb()), { chatId, limit: 20, reportStuck: true }));
   await step('nudge', () => runParkedNudge({ now, primaryEmail: email, primaryChatId: chatId }));
   await step('heartbeat', () => runHeartbeat({ now, primaryEmail: email, chatId }));
   return out;
@@ -146,7 +149,7 @@ export const errorDigest = onSchedule(
     schedule: 'every day 08:00',
     timeZone: 'America/Los_Angeles',
     region: 'us-central1',
-    // Every secret any of the three duties reads must be bound here, or its
+    // Every secret any of the four duties reads must be bound here, or its
     // process.env value is undefined at runtime and it silently does nothing.
     // SHEETS_DRIVE_SECRETS already includes ALLOWED_EMAILS (the fallback
     // household account) and serves the parked-charge nudge's category read.

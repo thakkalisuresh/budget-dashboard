@@ -143,6 +143,17 @@ describe('appendExpense', () => {
     expect(row[7]).toBe('whatsapp-bot');
   });
 
+  it('uses a caller-supplied uuid, and does not write again when that uuid is already in the sheet', async () => {
+    const charge = { category: 'Grocery', vendor: 'Safeway', amount: 10.49, txDate: '2026-12-26', sheetId: 's', monthName: 'December 2026', uuid: 'tx_1049_cafe0926' };
+    mockTokenThenApi(colAHeader, jsonResponse({ updatedRows: 1 }), jsonResponse({}));
+    expect((await appendExpense(charge)).uuid).toBe('tx_1049_cafe0926');
+
+    mockFetch.mockClear();
+    mockTokenThenApi(jsonResponse({ values: [['Month'], ['December', 2026, '2026-12-26', 'Safeway', 10.49, '', 'tx_1049_cafe0926']] }));
+    expect((await appendExpense(charge)).uuid).toBe('tx_1049_cafe0926');
+    expect(mockFetch.mock.calls.filter(c => ['PUT', 'POST'].includes(c[1]?.method) && !c[0].includes('oauth2'))).toHaveLength(0);
+  });
+
   it('sanitizes vendor name before appending', async () => {
     mockTokenThenApi(
       colAHeader,

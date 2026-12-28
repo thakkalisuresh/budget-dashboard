@@ -12,6 +12,8 @@ const { addMock, sendMock, getMock, batchMock, commitMock, deleteMock, updateMoc
 }));
 
 // Minimal Firestore stand-in: query chain + batch.
+vi.mock('../../functions/lib/bot-store.mjs', () => ({ createBotStore: () => ({}) }));
+vi.mock('../../functions/lib/_held-writes.mjs', () => ({ retryHeldWrites: vi.fn() }));
 vi.mock('../../functions/lib/firestore.mjs', () => ({
   getDb: () => ({
     collection: (name) => {

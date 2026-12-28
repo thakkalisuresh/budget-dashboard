@@ -54,6 +54,25 @@ export const msgNoSheet = (monthName) =>
 export const msgWriteFailed = ({ amount, vendor }) =>
   `❌ Save FAILED — this charge was NOT logged. Re-enter ${usd(amount)} at ${vendor} by hand.`;
 
+export const msgHeld = ({ amount, vendor }) =>
+  `⏳ Google wouldn't save ${usd(amount)} at ${vendor}. It's held, and I'll add it automatically. No need to re-enter it.`;
+
+const heldLines = (charges) => charges.map(c => `• ${c.vendor} · ${usd(c.amount)} → ${c.category}`).join('\n');
+
+/** Telegram: the first charge of an outage was held. */
+export const tgHeld = ({ amount, vendor }) =>
+  `⏳ Google won't save to your budget right now\n` +
+  `${vendor} · ${usd(amount)} is held, along with any that follow. I'll add them once saving works again.\n\n` +
+  `If this lasts, check whether your Google storage is full: one.google.com/storage`;
+
+export const tgHeldSaved = (charges) =>
+  `✅ Saved ${charges.length} held charge${charges.length === 1 ? '' : 's'}\n${heldLines(charges)}`;
+
+/** Daily reminder while Google still refuses. */
+export const tgHeldStuck = (charges, error) =>
+  `⏳ Google still won't save ${charges.length === 1 ? 'this charge' : `these ${charges.length} charges`}\n${heldLines(charges)}\n\n` +
+  `${error}\nI'll keep trying. Check whether your Google storage is full: one.google.com/storage`;
+
 /** A foreign charge whose rate could not be looked up: nothing was written. */
 export const msgConvertFailed = ({ original, currency }) =>
   `⚠️ Couldn't convert ${money(original, currency)} to dollars — nothing was logged. Add it by hand.`;

@@ -376,7 +376,7 @@ export const ERROR_CODES = {
   'WAL-002': {
     title: 'Wallet transaction write failed',
     severity: 'fatal',
-    cause: 'The charge arrived but could not be written to the sheet. It is LOST unless re-entered.',
+    cause: 'The charge arrived but could not be written to the sheet, and could not be held for a retry either. It is LOST unless re-entered.',
     fix: 'Add it manually. This is the most important error in the system to act on.',
   },
   'WAL-003': {
@@ -414,6 +414,12 @@ export const ERROR_CODES = {
     severity: 'degraded',
     cause: 'A wallet notification in a non-USD currency (for example €16.00) arrived, but the exchange rate could not be looked up or the currency code is unknown. The charge was NOT logged and no duplicate-guard claim was taken; the phone banner and the household primary\'s Telegram both say so.',
     fix: 'Add the charge by hand (the card issuer\'s app notification, in USD, is the exact amount). If it repeats for a normal currency, check that open.er-api.com is reachable.',
+  },
+  'WAL-009': {
+    title: 'Wallet charge held for retry',
+    severity: 'degraded',
+    cause: 'Google Sheets refused to save the charge, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.',
+    fix: 'Nothing to re-enter. If it keeps happening, the usual cause of a 403 is full Google storage on the sheet owner\'s account: one.google.com/storage.',
   },
 
   /* ── FX: currency ─────────────────────────────────────────────────────── */
