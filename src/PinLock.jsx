@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Lock, Fingerprint, X } from 'lucide-react';
+import { confirmDiscardQueue } from './offlineQueue.js';
 
 const PIN_KEY            = 'budget_pin_hash';
 const PIN_SALT_KEY       = 'budget_pin_salt';
@@ -450,7 +451,7 @@ export function PinLockScreen({ locked, setting, pinHash, onUnlock, onBiometricU
 
         {locked && !setting && (
           <button
-            onClick={onSignOut}
+            onClick={() => { if (confirmDiscardQueue()) onSignOut(); }}
             className="text-xs transition-colors"
             style={{ color: 'oklch(40% 0.003 265)' }}
           >

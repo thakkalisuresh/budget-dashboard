@@ -49,6 +49,14 @@ export function clearQueue() {
   localStorage.removeItem(QUEUE_KEY);
 }
 
+// Signing out empties the queue, so check first. True = OK to go ahead.
+export function confirmDiscardQueue() {
+  const n = getQueue().length;
+  return n === 0 || window.confirm(
+    `${n} expense${n === 1 ? '' : 's'} on this device ${n === 1 ? "hasn't" : "haven't"} synced yet. Signing out will delete ${n === 1 ? 'it' : 'them'}. Sign out anyway?`
+  );
+}
+
 // Bump the retry count on a single item (used to back off, or give up after N tries).
 export function updateRetries(id, count) {
   saveQueue(getQueue().map(i => i.id === id ? { ...i, retries: count } : i));
