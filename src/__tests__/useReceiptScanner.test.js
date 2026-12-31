@@ -34,6 +34,7 @@ vi.mock('../useExpense.js', () => ({ addOrUpdateExpense: (...args) => save(...ar
 
 const { useReceiptScanner } = await import('../useReceiptScanner.js');
 
+// eslint-disable-next-line react-hooks/rules-of-hooks
 const render = () => { cursor = 0; return useReceiptScanner({ accessToken: 't', sheetId: 'jun', monthName: 'June 2026' }); };
 const scan = (...files) => render().handleFileChange({ target: { files } });
 
@@ -70,3 +71,29 @@ it('moves on to the receipt after a statement that was only readable the second 
   expect(render().phase).toBe('confirming');
   expect(render().vendor).toBe('Walmart');
 });
+
+const failFor = (vendor) => save.mockImplementation(async (_category, v) => {
+  if (v === vendor) throw new Error('quota');
+});
+
+it('reports the statement rows that failed apart from the ones that saved', async () => {
+  failFor('Shell');
+  await scan(STATEMENT);
+  await render().handleStatementImport();
+  const s = render();
+  expect(s.phase).toBe('summary');
+  expect(s.stmtSaved.map(t => t.vendor)).toEqual(['Netflix']);
+  expect(s.stmtFailed.map(t => t.vendor)).toEqual(['Shell']);
+});
+
+it.each(['handleClose', 'handleSkip'])(
+  'still shows failed rows when the receipt after the statement is dropped with %s', async (leave) => {
+    failFor('Shell');
+    await scan(STATEMENT, RECEIPT);
+    await render().handleStatementImport();
+    await render()[leave]();
+    expect(render().phase).toBe('summary');
+    render().handleClose();
+    expect(render().phase).toBe('idle');
+    expect(render().stmtFailed).toEqual([]);
+  });

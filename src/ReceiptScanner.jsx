@@ -632,9 +632,8 @@ function SplitReceiptModal({ s }) {
 
 function SummaryModal({ s }) {
   if (s.phase !== 'summary') return null;
-  const savedMonths = [...new Set(s.stmtSavedCount > 0
-    ? s.stmtTransactions.filter(t => t.selected).map(t => t.target.name)
-    : s.savedReceipts.map(r => r.month))].join(', ');
+  const saved = s.stmtSaved.length > 0 ? s.stmtSaved : s.savedReceipts;
+  const savedMonths = [...new Set(saved.map(r => r.month || r.target.name))].join(', ');
   return (
     <>
       <Backdrop onClick={s.handleClose} />
@@ -645,40 +644,42 @@ function SummaryModal({ s }) {
           <div className="px-8 pt-8 pb-6 flex-shrink-0" style={{ borderBottom: '1px solid var(--sur-8)' }}>
             <div className="flex items-center gap-3 mb-1">
               <div className="w-9 h-9 rounded-2xl flex items-center justify-center" style={{ background: 'oklch(70% 0.15 145 / 15%)' }}>
-                <CheckCircle className="w-5 h-5" style={{ color: 'var(--color-success)' }} />
+                {saved.length > 0
+                  ? <CheckCircle className="w-5 h-5" style={{ color: 'var(--color-success)' }} />
+                  : <AlertCircle className="w-5 h-5" style={{ color: 'var(--color-danger)' }} />}
               </div>
               <p className="text-lg font-black" style={{ color: 'var(--color-text)' }}>
-                {s.stmtSavedCount > 0
-                  ? `${s.stmtSavedCount} Transaction${s.stmtSavedCount !== 1 ? 's' : ''} Imported`
+                {saved.length === 0 ? 'Nothing Saved' : s.stmtSaved.length > 0
+                  ? `${s.stmtSaved.length} Transaction${s.stmtSaved.length !== 1 ? 's' : ''} Imported`
                   : s.savedReceipts.length === 1 ? '1 Receipt Added' : `${s.savedReceipts.length} Receipts Added`}
               </p>
             </div>
-            <p className="text-xs ml-12" style={{ color: 'var(--color-text-muted)' }}>All expenses saved to {savedMonths}</p>
+            {saved.length > 0 && (
+              <p className="text-xs ml-12" style={{ color: 'var(--color-text-muted)' }}>
+                {s.stmtFailed.length > 0 ? 'Saved to' : 'All expenses saved to'} {savedMonths}
+              </p>
+            )}
           </div>
 
           <div className="overflow-y-auto flex-1 px-8 py-6 space-y-3">
-            {s.stmtSavedCount > 0
-              ? s.stmtTransactions.filter(t => t.selected).map((t, i) => (
-                  <div key={i} className="flex items-center justify-between py-3 px-4 rounded-2xl"
-                    style={{ background: 'var(--sur-5)', border: '1px solid var(--sur-8)' }}>
-                    <div>
-                      <p className="text-sm font-bold" style={{ color: 'var(--color-text)' }}>{t.vendor}</p>
-                      <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-muted)' }}>{t.category}</p>
-                    </div>
-                    <p className="text-sm font-black" style={{ color: 'var(--color-text)' }}>${t.amount?.toFixed(2)}</p>
-                  </div>
-                ))
-              : s.savedReceipts.map((r, i) => (
-                  <div key={i} className="flex items-center justify-between py-3 px-4 rounded-2xl"
-                    style={{ background: 'var(--sur-5)', border: '1px solid var(--sur-8)' }}>
-                    <div>
-                      <p className="text-sm font-bold" style={{ color: 'var(--color-text)' }}>{r.vendor}</p>
-                      <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-muted)' }}>{r.category}</p>
-                    </div>
-                    <p className="text-sm font-black" style={{ color: 'var(--color-text)' }}>${r.amount.toFixed(2)}</p>
-                  </div>
-                ))
-            }
+            {s.stmtFailed.length > 0 && (
+              <div className="px-4 py-3 rounded-2xl text-xs" style={{ color: 'var(--color-danger)', background: 'oklch(62% 0.22 25 / 10%)' }}>
+                <p className="font-black">{s.stmtFailed.length} not saved — please add {s.stmtFailed.length === 1 ? 'it' : 'them'} again:</p>
+                {s.stmtFailed.map((t, i) => (
+                  <p key={i} className="mt-1">{t.vendor} · ${t.amount?.toFixed(2)} · {t.txDate}</p>
+                ))}
+              </div>
+            )}
+            {saved.map((r, i) => (
+              <div key={i} className="flex items-center justify-between py-3 px-4 rounded-2xl"
+                style={{ background: 'var(--sur-5)', border: '1px solid var(--sur-8)' }}>
+                <div>
+                  <p className="text-sm font-bold" style={{ color: 'var(--color-text)' }}>{r.vendor}</p>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-muted)' }}>{r.category}</p>
+                </div>
+                <p className="text-sm font-black" style={{ color: 'var(--color-text)' }}>${r.amount?.toFixed(2)}</p>
+              </div>
+            ))}
 
             {s.unmatchedLogged.length > 0 && (
               <div className="pt-2">

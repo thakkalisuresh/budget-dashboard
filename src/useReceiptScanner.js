@@ -52,7 +52,8 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
   const [showCurrencyPrompt, setShowCurrencyPrompt] = useState(false);
 
   const [stmtTransactions, setStmtTransactions] = useState([]);
-  const [stmtSavedCount, setStmtSavedCount]     = useState(0);
+  const [stmtSaved, setStmtSaved]   = useState([]); // statement rows written since the scanner opened
+  const [stmtFailed, setStmtFailed] = useState([]); // rows that could not be written
 
   // Split-receipt state (Costco/Amazon → per-category split).
   // ONE flat list holds every line item, whether learned history, the keyword
@@ -378,7 +379,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
 
     const timing = startScanTiming('import');
     setPhase('statement-importing');
-    let count = 0;
+    const saved = [], failed = [];
     for (const t of toImport) {
       try {
         await addOrUpdateExpense(
@@ -393,11 +394,12 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
         if (t.isRecurring) {
           onSaveRecurring?.({ category: t.category || 'Misc', vendor: t.vendor, amount: t.amount });
         }
-        count++;
-      } catch { /* skip failures silently */ }
+        saved.push(t);
+      } catch { failed.push(t); }
     }
     timing.mark('write');
-    setStmtSavedCount(count);
+    setStmtSaved(prev => [...prev, ...saved]);
+    setStmtFailed(prev => [...prev, ...failed]);
     onSuccess?.();
 
     if (activeCategories.length > 0) {
@@ -413,7 +415,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
       } catch { /* non-critical */ }
     }
     timing.mark('reconcile');
-    timing.end({ imported: count, total: toImport.length });
+    timing.end({ imported: saved.length, total: toImport.length });
 
     if (queue.length > 0) {
       await processReceiptFile(queue[0]);
@@ -503,6 +505,13 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
   };
 
   const handleClose = () => {
+    // Leaving a receipt that followed a statement: rows of that statement that
+    // failed have not been reported yet.
+    if (stmtFailed.length > 0 && phase !== 'summary') {
+      setQueue([]);
+      setPhase('summary');
+      return;
+    }
     setPhase('idle');
     setScanError('');
     setFormErr('');
@@ -510,7 +519,8 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
     setQueueIndex(0);
     setSavedReceipts([]);
     setStmtTransactions([]);
-    setStmtSavedCount(0);
+    setStmtSaved([]);
+    setStmtFailed([]);
     setEditingIndex(null);
     setDupWarning(false);
     setProcessingProgress(null);
@@ -558,7 +568,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
     vendor, setVendor, amount, setAmount, category, setCategory,
     isRandom, setIsRandom, txDate, setTxDate, monthNote, paymentMethod, setPaymentMethod, bookingMethod, setBookingMethod, tip, setTip, formErr, dupWarning, setDupWarning,
     savedReceipts, foreignCurrency, showCurrencyPrompt,
-    stmtTransactions, setStmtTransactions, stmtSavedCount,
+    stmtTransactions, setStmtTransactions, stmtSaved, stmtFailed,
     // Split state
     splitVendor, splitTotal, splitPaymentMethod, splitGroups, splitItems, splitReady, splitAsking, splitSavedSummary,
     editingIndex, setEditingIndex, editVendor, setEditVendor,
