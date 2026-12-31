@@ -4,8 +4,9 @@
 // months, auto-picks a sensible default (the current calendar month, else the
 // latest), and holds the small bits of UI state for the new/delete-month dialogs.
 // ════════════════════════════════════════════════════════════════════════════
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useMonths } from './useMonths.js';
+import { pickMonth } from './monthList.js';
 
 export function useMonthSelection(accessToken, allowedEmails) {
   // Delegate the actual list/create/delete of months to the useMonths hook.
@@ -13,7 +14,13 @@ export function useMonthSelection(accessToken, allowedEmails) {
     useMonths(accessToken, allowedEmails);
 
   const defaultSheetId = import.meta.env.VITE_SHEET_ID;     // fallback sheet id from env
-  const [selectedSheetId, setSelectedSheetId] = useState(defaultSheetId); // which month is open
+  const [selectedSheetId, setSheetId] = useState(defaultSheetId); // which month is open
+  // Set once the user chooses a month, so a list reload can't move them off it.
+  const userPicked = useRef(false);
+  const setSelectedSheetId = useCallback((id) => {
+    userPicked.current = true;
+    setSheetId(id);
+  }, []);
   const [showNewMonth, setShowNewMonth]     = useState(false);  // is the "new month" dialog open?
   const [deleteConfirm, setDeleteConfirm]   = useState(null);   // month awaiting delete confirmation
   const [deleteInput, setDeleteInput]       = useState('');     // text typed to confirm a delete
@@ -25,11 +32,12 @@ export function useMonthSelection(accessToken, allowedEmails) {
     return `${now.toLocaleString('en-US', { month: 'long' })} ${now.getFullYear()}`;
   }, []);
 
-  // Once the month list loads, auto-select the current month if present, else the newest.
+  // Runs on every list load, including the reload after an hourly token refresh.
   useEffect(() => {
     if (months.length === 0) return;
-    const match = months.find(m => m.name.toLowerCase() === currentMonthLabel.toLowerCase());
-    setSelectedSheetId(match ? match.sheetId : months[months.length - 1].sheetId);
+    setSheetId(selectedId => pickMonth({
+      months, currentLabel: currentMonthLabel, selectedId, userPicked: userPicked.current,
+    }));
   }, [months, currentMonthLabel]);
 
   // The full month object matching the currently selected id.
