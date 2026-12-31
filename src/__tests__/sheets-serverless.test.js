@@ -5,6 +5,9 @@ vi.stubEnv('GOOGLE_CLIENT_SECRET', 'test-secret');
 vi.stubEnv('GOOGLE_DRIVE_REFRESH_TOKEN', 'test-refresh-token');
 vi.stubEnv('VITE_TEMPLATE_SHEET_ID', 'template-sheet-id');
 
+// The real lock would reach for Firestore; sheet-lock.test.js covers it.
+vi.mock('../../functions/lib/_sheet-lock.mjs', () => ({ withTabLock: (_sheetId, _tab, fn) => fn() }));
+
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
