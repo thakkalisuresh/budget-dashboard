@@ -1,4 +1,5 @@
 import { apiFetch } from './sheetApi.js';
+import { spendSource } from './sheetSpendFormula.js';
 import { DEFAULT_CARD_OWNERS, DEFAULT_PEOPLE, cardsForOwner } from './cardOwners.js';
 
 const SPLIT_SHEET = 'By Person';
@@ -21,20 +22,16 @@ export function ownerRegex(cards) {
   return cards.map(escapeRe).join('|');
 }
 
-// Excludes deleted / renamed / edited / undo audit rows — same filter the Cards
-// Summary tab uses, so totals reflect live spend only.
-const EXCLUDE_ACTIONS = "NOT B MATCHES '(?i).*(delet|renam|undo|edited).*'";
+export const personTotalFormula = (src, re) =>
+  `=IFERROR(SUM(QUERY(${src.data},"SELECT ${src.amount} WHERE ${src.card} MATCHES '${re}' AND ${src.where}",${src.headers})),0)`;
 
-const totalFormula = (re) =>
-  `=IFERROR(SUM(QUERY(History!A:K,"SELECT E WHERE K MATCHES '${re}' AND ${EXCLUDE_ACTIONS}",0)),0)`;
-
-const categoryFormula = (re) =>
-  `=IFERROR(QUERY(History!A:K,"SELECT C, SUM(E) WHERE K MATCHES '${re}' AND ${EXCLUDE_ACTIONS} GROUP BY C ORDER BY SUM(E) DESC LABEL C 'Category', SUM(E) 'Spend'"),{"No spending yet",""})`;
+export const personCategoryFormula = (src, re) =>
+  `=IFERROR(QUERY(${src.data},"SELECT ${src.category}, SUM(${src.amount}) WHERE ${src.card} MATCHES '${re}' AND ${src.where} GROUP BY ${src.category} ORDER BY SUM(${src.amount}) DESC LABEL ${src.category} 'Category', SUM(${src.amount}) 'Spend'",${src.headers}),{"No spending yet",""})`;
 
 /**
  * Ensure the per-month "By Person" tab exists and reflects the current
  * card→owner map. Left column = you, right column = your wife, derived live
- * from each transaction's payment method (col K of History). No backfill needed.
+ * from each expense's payment method. No backfill needed.
  *
  * Idempotent and cheap to call on every Split-tab open; mirrors
  * ensureCardsSummarySheet().
@@ -44,6 +41,7 @@ export async function ensurePersonSplitSheet(
   accessToken,
   cardOwners = DEFAULT_CARD_OWNERS,
   people = DEFAULT_PEOPLE,
+  monthName = '',
 ) {
   if (!sheetId || !accessToken) return;
 
@@ -60,8 +58,8 @@ export async function ensurePersonSplitSheet(
 
   // Create the tab if missing
   const meta = await apiFetch(sheetId, '?fields=sheets.properties.title', { headers: auth });
-  const exists = (meta.sheets || []).some(s => s.properties?.title === SPLIT_SHEET);
-  if (!exists) {
+  const tabNames = (meta.sheets || []).map(s => s.properties?.title);
+  if (!tabNames.includes(SPLIT_SHEET)) {
     await apiFetch(sheetId, ':batchUpdate', {
       method: 'POST',
       headers: authJson,
@@ -69,23 +67,25 @@ export async function ensurePersonSplitSheet(
     });
   }
 
+  const src = spendSource(tabNames, monthName);
+
   // Write/refresh the layout: title, subtitle, totals comparison, and two
   // side-by-side category breakdowns (you on the left, wife on the right).
   const data = [
     { range: `'${SPLIT_SHEET}'!A1`, values: [['By Person — Spending Split']] },
-    { range: `'${SPLIT_SHEET}'!A2`, values: [['Auto-updating from History · owner derived from card · excludes edits, deletions & undos']] },
+    { range: `'${SPLIT_SHEET}'!A2`, values: [['Auto-updating · owner derived from card']] },
     {
       range: `'${SPLIT_SHEET}'!A4:B6`,
       values: [
-        [meName,   totalFormula(meRe)],
-        [wifeName, totalFormula(wifeRe)],
+        [meName,   personTotalFormula(src, meRe)],
+        [wifeName, personTotalFormula(src, wifeRe)],
         [`Difference (${meName} − ${wifeName})`, '=B4-B5'],
       ],
     },
     { range: `'${SPLIT_SHEET}'!A8`, values: [[`${meName} — by category`]] },
     { range: `'${SPLIT_SHEET}'!D8`, values: [[`${wifeName} — by category`]] },
-    { range: `'${SPLIT_SHEET}'!A9`, values: [[categoryFormula(meRe)]] },
-    { range: `'${SPLIT_SHEET}'!D9`, values: [[categoryFormula(wifeRe)]] },
+    { range: `'${SPLIT_SHEET}'!A9`, values: [[personCategoryFormula(src, meRe)]] },
+    { range: `'${SPLIT_SHEET}'!D9`, values: [[personCategoryFormula(src, wifeRe)]] },
   ];
 
   await apiFetch(sheetId, '/values:batchUpdate', {

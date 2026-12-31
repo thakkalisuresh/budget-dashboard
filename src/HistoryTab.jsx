@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Clock, Inbox, Undo2, Copy, ChevronDown, ChevronRight } from 'lucide-react';
 import { fetchHistory, undoHistoryEntry, formatTxDate } from './sheetsApi.js';
-import { getEffectiveSheetMap } from './sheetHelpers.js';
+import { getTabCategories } from './sheetHelpers.js';
 import { scanDuplicates, suggestKeeper, deleteTransactions } from './duplicateScan.js';
 import { userMessage } from './errorCodes.js';
 import { canUndoAction } from './historyActions.js';
@@ -81,7 +81,7 @@ function DuplicatesPanel({ sheetId, accessToken, currencySymbol, onDeleted }) {
     setScanning(true);
     setError('');
     try {
-      const found = await scanDuplicates(Object.keys(getEffectiveSheetMap()), accessToken, sheetId);
+      const found = await scanDuplicates(getTabCategories(), accessToken, sheetId);
       setClusters(found);
       // Pre-select the best candidate so the common case is one confirm.
       const picks = {};

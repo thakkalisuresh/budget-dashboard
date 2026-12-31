@@ -1,46 +1,47 @@
 import { apiFetch } from './sheetApi.js';
+import { spendSource } from './sheetSpendFormula.js';
 
 const CARDS_SHEET = 'Cards Summary';
 const _cardsReady = new Set();
 
-export async function ensureCardsSummarySheet(sheetId, accessToken) {
+export function cardsSummaryFormula(src) {
+  const { data, headers, vendor, amount, date, card, where } = src;
+  return `=IFERROR(QUERY(${data},"SELECT ${card}, SUM(${amount}), COUNT(${amount}), MAX(${date}), MAX(${vendor}) WHERE ${where} GROUP BY ${card} ORDER BY SUM(${amount}) DESC LABEL ${card} 'Card', SUM(${amount}) 'Total Spend', COUNT(${amount}) 'Transactions', MAX(${date}) 'Last Date', MAX(${vendor}) 'Last Vendor'",${headers}),{"No card data yet","","","",""})`;
+}
+
+/**
+ * Ensure the per-month "Cards Summary" tab exists with the current formula.
+ * Written once per session even when the tab is there, so months created with
+ * an older formula are corrected when they are opened.
+ */
+export async function ensureCardsSummarySheet(sheetId, accessToken, monthName = '') {
   if (_cardsReady.has(sheetId)) return;
 
-  const meta = await apiFetch(sheetId, '?fields=sheets.properties.title', {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  const exists = (meta.sheets || []).some(s => s.properties?.title === CARDS_SHEET);
+  const auth = { Authorization: `Bearer ${accessToken}` };
+  const authJson = { ...auth, 'Content-Type': 'application/json' };
 
-  if (!exists) {
+  const meta = await apiFetch(sheetId, '?fields=sheets.properties.title', { headers: auth });
+  const tabNames = (meta.sheets || []).map(s => s.properties?.title);
+
+  if (!tabNames.includes(CARDS_SHEET)) {
     await apiFetch(sheetId, ':batchUpdate', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      headers: authJson,
       body: JSON.stringify({ requests: [{ addSheet: { properties: { title: CARDS_SHEET } } }] }),
     });
-
-    // Title and subtitle rows
-    const headerRange = encodeURIComponent(`'${CARDS_SHEET}'!A1:A2`);
-    await apiFetch(sheetId, `/values/${headerRange}?valueInputOption=RAW`, {
-      method: 'PUT',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        values: [
-          ['Cards Summary'],
-          ['Auto-updating from History · June 2026 onwards · Excludes edits, deletions, and undos'],
-        ],
-      }),
-    });
-
-    // QUERY formula — groups History by payment method (col K), summing amounts (col E)
-    // Excludes: Deleted, Renamed, Edited, Undo actions; blank payment method rows (pre-June data)
-    const queryRange = encodeURIComponent(`'${CARDS_SHEET}'!A4`);
-    const formula = `=IFERROR(QUERY(History!A:K,"SELECT K, SUM(E), COUNT(E), MAX(J), MAX(D) WHERE K IS NOT NULL AND K <> '' AND NOT B MATCHES '(?i).*(delet|renam|undo|edited).*' GROUP BY K ORDER BY SUM(E) DESC LABEL K 'Card', SUM(E) 'Total Spend', COUNT(E) 'Transactions', MAX(J) 'Last Date', MAX(D) 'Last Vendor'"),{"No card data yet","","","",""})`;
-    await apiFetch(sheetId, `/values/${queryRange}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values: [[formula]] }),
-    });
   }
+
+  await apiFetch(sheetId, '/values:batchUpdate', {
+    method: 'POST',
+    headers: authJson,
+    body: JSON.stringify({
+      valueInputOption: 'USER_ENTERED',
+      data: [
+        { range: `'${CARDS_SHEET}'!A1:A2`, values: [['Cards Summary'], ['Auto-updating · expenses with a card, from June 2026 onwards']] },
+        { range: `'${CARDS_SHEET}'!A4`, values: [[cardsSummaryFormula(spendSource(tabNames, monthName))]] },
+      ],
+    }),
+  });
 
   _cardsReady.add(sheetId);
 }

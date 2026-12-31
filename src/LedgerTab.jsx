@@ -6,7 +6,7 @@ import { RefreshCw, Inbox, SlidersHorizontal, ArrowUpDown, X, Download, Search, 
 // only render the visible window. Below it, we keep the lightweight .map() render
 // with its staggered entrance animation (no perf issue at typical monthly counts).
 const VIRTUALIZE_THRESHOLD = 150;
-import { getAllCategoryNames, fetchDetailRows, fetchHistory, fuzzyNamesMatch, formatTxDate, moveTransactionCategory } from './sheetsApi.js';
+import { getTabCategories, fetchDetailRows, fetchHistory, fuzzyNamesMatch, formatTxDate, moveTransactionCategory } from './sheetsApi.js';
 import { downloadBlob, downloadCSV, transactionsToJson } from './exportHelpers.js';
 import { CategoryPickerSheet } from './CategoryPickerSheet.jsx';
 import { userMessage } from './errorCodes.js';
@@ -44,7 +44,7 @@ function formatDate(iso) {
 
 
 async function buildLedger(sheetId, accessToken, monthName = '') {
-  const categories = getAllCategoryNames();
+  const categories = getTabCategories();
   // A failed category read must not look like an empty category: an empty
   // ledger that got cached reads as "no results" and hides real transactions.
   // Track failures so the caller can warn and skip caching a partial ledger.

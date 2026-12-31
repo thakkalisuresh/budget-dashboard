@@ -3,7 +3,7 @@ import { Users, RefreshCw, Inbox, CreditCard, ChevronDown, ChevronRight } from '
 import { ensurePersonSplitSheet } from './sheetsApi.js';
 import { ownerForCard, ownerLabel, DEFAULT_CARD_OWNERS, DEFAULT_PEOPLE } from './cardOwners.js';
 import { fetchMonthSpend, partialSpendNote } from './sheetSpend.js';
-import { getEffectiveSheetMap } from './sheetHelpers.js';
+import { getTabCategories } from './sheetHelpers.js';
 import { collectMethodlessRows, saveAssignments, buildCardOptions } from './backfillPaymentMethod.js';
 
 const money = (n, sym) => `${sym}${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -66,7 +66,7 @@ function BackfillPanel({ sheetId, accessToken, currencySymbol, cards, onSaved })
     setScanning(true);
     setError('');
     try {
-      const categories = Object.keys(getEffectiveSheetMap());
+      const categories = getTabCategories();
       setRows(await collectMethodlessRows(categories, accessToken, sheetId));
     } catch (e) {
       setError(e?.message || 'Could not scan for transactions.');
@@ -208,7 +208,7 @@ export function SplitTab({ sheetId, accessToken, monthName = '', currencySymbol 
     if (isRefresh) setRefreshing(true); else setLoading(true);
     try {
       // Build/refresh the per-month "By Person" sheet tab (no-op if unchanged)
-      ensurePersonSplitSheet(sheetId, accessToken, cardOwners, people).catch(() => {});
+      ensurePersonSplitSheet(sheetId, accessToken, cardOwners, people, monthName).catch(() => {});
       const spend = await fetchMonthSpend(sheetId, accessToken, monthName, { fresh: isRefresh });
       setEntries(spend.entries);
       setFailed(spend.failed);
