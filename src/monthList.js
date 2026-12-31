@@ -41,3 +41,13 @@ export function monthForDate(months, dateIso, fallback) {
   const ordinal = Number(parts[1]) * 12 + Number(parts[2]) - 1;
   return (months || []).find(m => monthOrdinal(m.name) === ordinal) || fallback;
 }
+
+/** What to tell the user when a purchase isn't from the open month; '' when it is. */
+export function saveMonthNote(months, dateIso, openMonth) {
+  const target = monthForDate(months, dateIso, null);
+  if (target) return target.sheetId === openMonth.sheetId ? '' : `Will be saved to ${target.name}`;
+  const parts = /^(\d{4})-(\d{2})-\d{2}$/.exec(dateIso || '');
+  if (!parts || monthOrdinal(openMonth.name) === Number(parts[1]) * 12 + Number(parts[2]) - 1) return '';
+  const month = MONTH_NAMES[Number(parts[2]) - 1];
+  return `No sheet for ${month[0].toUpperCase()}${month.slice(1)} ${parts[1]}, so this will be saved to ${openMonth.name}`;
+}

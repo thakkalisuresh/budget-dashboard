@@ -11,7 +11,7 @@ const getPdfParsers = () => Promise.all([
 ]);
 import { runDeduplication, reconcileFingerprint, removeCredited } from './reconcileDedup.js';
 import { getAllCategoryNames, fetchDetailRows, updateVendorAmounts, checkExistingExpense } from './sheetsApi.js';
-import { monthForDate } from './monthList.js';
+import { monthForDate, saveMonthNote } from './monthList.js';
 import { invalidateLedger } from './ledgerCache.js';
 import { applyCardRules } from './smartRules.js';
 import { addOrUpdateExpense } from './useExpense.js';
@@ -330,7 +330,7 @@ function TransferRow({ tx, decision, onChange, categories }) {
 }
 
 // Cross-month row
-function CrossMonthRow({ tx, decision, onChange, categories }) {
+function CrossMonthRow({ tx, note, decision, onChange, categories }) {
   return (
     <div className="px-4 py-3 flex items-center gap-3">
       <div className="flex-1 min-w-0">
@@ -340,6 +340,7 @@ function CrossMonthRow({ tx, decision, onChange, categories }) {
             <CategorySelect value={decision?.category ?? tx.suggestedCategory ?? 'Misc'} onChange={v => onChange({ category: v })} categories={categories} />
           )}
           <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{formatDate(tx.date)}</span>
+          {decision?.action === 'import' && note && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{note}</span>}
         </div>
       </div>
       <div className="flex flex-col items-end gap-2 flex-shrink-0">
@@ -899,7 +900,7 @@ export function ReconcileDialog({ monthName, sheetId, months = [], accessToken, 
                   onSkipAll={() => setAllInGroup(crossTxs.map(t => t.id), 'skip')}
                 >
                   {crossTxs.map(tx => (
-                    <CrossMonthRow key={tx.id} tx={tx} decision={decisions[tx.id]}
+                    <CrossMonthRow key={tx.id} tx={tx} note={saveMonthNote(months, tx.date, { sheetId, name: monthName })} decision={decisions[tx.id]}
                       onChange={p => updateDecision(tx.id, p)} categories={categories} />
                   ))}
                 </ReviewSection>

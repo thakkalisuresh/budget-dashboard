@@ -6,7 +6,7 @@ import {
   extractFromFile, validateCategories, checkDuplicatesByMonth, purchaseDate, resolveCardName,
   loadFxCache, saveFxCache, isPlausibleRate, warmClaudeProxy,
 } from './receiptHelpers.js';
-import { monthForDate } from './monthList.js';
+import { monthForDate, saveMonthNote } from './monthList.js';
 import { invalidateLedger } from './ledgerCache.js';
 import { startScanTiming } from './scanTiming.js';
 import { resolveMCC } from './vendorMCC.js';
@@ -90,6 +90,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
   // A purchase is saved to the month it was made in, when that month has a sheet.
   const openMonth = { sheetId, name: monthName };
   const saveMonth = monthForDate(months, txDate, openMonth);
+  const monthNote = (dateIso) => saveMonthNote(months, dateIso, openMonth);
   // onSuccess only refreshes the open month
   const wroteTo = (target) => { if (target.sheetId !== sheetId) invalidateLedger(target.sheetId); };
 
@@ -551,7 +552,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
     phase, scanError, processingProgress, unmatchedLogged,
     queue, queueIndex, wasUnreadable,
     vendor, setVendor, amount, setAmount, category, setCategory,
-    isRandom, setIsRandom, txDate, setTxDate, openMonth, saveMonth, paymentMethod, setPaymentMethod, bookingMethod, setBookingMethod, tip, setTip, formErr, dupWarning, setDupWarning,
+    isRandom, setIsRandom, txDate, setTxDate, monthNote, paymentMethod, setPaymentMethod, bookingMethod, setBookingMethod, tip, setTip, formErr, dupWarning, setDupWarning,
     savedReceipts, foreignCurrency, showCurrencyPrompt,
     stmtTransactions, setStmtTransactions, stmtSavedCount,
     // Split state

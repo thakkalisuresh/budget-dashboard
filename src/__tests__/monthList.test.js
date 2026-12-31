@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sortMonthsNewestFirst, pickMonth, monthForDate } from '../monthList.js';
+import { sortMonthsNewestFirst, pickMonth, monthForDate, saveMonthNote } from '../monthList.js';
 
 const m = (name) => ({ name, sheetId: `id-${name}` });
 const MONTHS = [m('December 2026'), m('November 2026'), m('January 2026')];
@@ -58,5 +58,24 @@ describe('monthForDate', () => {
   it('falls back to the open month without a usable date', () => {
     expect(monthForDate(MONTHS, null, open)).toBe(open);
     expect(monthForDate(MONTHS, 'garbage', open)).toBe(open);
+  });
+});
+
+describe('saveMonthNote', () => {
+  const open = m('December 2026');
+
+  it('says nothing for a purchase from the open month, or one without a date', () => {
+    expect(saveMonthNote(MONTHS, '2026-12-05', open)).toBe('');
+    expect(saveMonthNote([], '2026-12-05', open)).toBe('');
+    expect(saveMonthNote(MONTHS, null, open)).toBe('');
+  });
+
+  it('names the other month it will be saved to', () => {
+    expect(saveMonthNote(MONTHS, '2026-11-30', open)).toBe('Will be saved to November 2026');
+  });
+
+  it('says so when that month has no sheet', () => {
+    expect(saveMonthNote(MONTHS, '2026-06-02', open))
+      .toBe('No sheet for June 2026, so this will be saved to December 2026');
   });
 });

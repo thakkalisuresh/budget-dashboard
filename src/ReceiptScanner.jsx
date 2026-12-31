@@ -95,8 +95,8 @@ function PurchaseDateField({ s, disabled }) {
       <label className="text-[11px] font-black uppercase tracking-widest" style={{ color: 'var(--color-text-muted)' }}>Date</label>
       <input type="date" value={s.txDate} max={todayIso()} disabled={disabled}
         onChange={e => s.setTxDate(e.target.value || todayIso())} className={inputCls} style={inputStyle} />
-      {s.saveMonth.sheetId !== s.openMonth.sheetId && (
-        <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Will be saved to {s.saveMonth.name}</p>
+      {s.monthNote(s.txDate) && (
+        <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{s.monthNote(s.txDate)}</p>
       )}
     </div>
   );
@@ -288,7 +288,7 @@ function ReceiptConfirmModal({ s }) {
   );
 }
 
-function StatementTransactionRow({ t, i, openSheetId, onToggle, onEdit, onToggleNonMonthly, onToggleRecurring }) {
+function StatementTransactionRow({ t, i, note, onToggle, onEdit, onToggleNonMonthly, onToggleRecurring }) {
   return (
     <div
       className="flex flex-col p-3 rounded-2xl transition-colors"
@@ -312,7 +312,7 @@ function StatementTransactionRow({ t, i, openSheetId, onToggle, onEdit, onToggle
           <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
             <span className="text-xs font-medium" style={{ color: 'var(--color-text-muted)' }}>{t.category || 'No category'}</span>
             {t.date && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>· {t.date}</span>}
-            {t.target.sheetId !== openSheetId && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>→ {t.target.name}</span>}
+            {note && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>· {note}</span>}
             {t.card && (
               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap"
                 style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent-text)', border: '1px solid var(--color-accent-border)' }}>💳 {t.card}</span>
@@ -392,7 +392,7 @@ function StatementReviewModal({ s }) {
 
           <div className="overflow-y-auto flex-1 px-6 pb-4 space-y-2">
             {s.stmtTransactions.map((t, i) => (
-              <StatementTransactionRow key={i} t={t} i={i} openSheetId={s.openMonth.sheetId} onToggle={toggleSelection} onEdit={s.openRowEdit} onToggleNonMonthly={toggleNonMonthly} onToggleRecurring={toggleRecurring} />
+              <StatementTransactionRow key={i} t={t} i={i} note={s.monthNote(t.txDate)} onToggle={toggleSelection} onEdit={s.openRowEdit} onToggleNonMonthly={toggleNonMonthly} onToggleRecurring={toggleRecurring} />
             ))}
           </div>
 
