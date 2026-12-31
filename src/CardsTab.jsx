@@ -1,12 +1,12 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { CreditCard, RefreshCw, Inbox, Award, TrendingUp } from 'lucide-react';
-import { fetchHistory, formatTxDate, ensureCardsSummarySheet, CATEGORIES } from './sheetsApi.js';
+import { formatTxDate, ensureCardsSummarySheet, CATEGORIES } from './sheetsApi.js';
 import {
   calculateRewards, rewardsDollarValue, bestCardTable, cardEarnsRewards,
   resolveMCC, getEffectiveRates, UR_POINT_VALUE_CSR, UR_POINT_VALUE_CFU,
 } from './cardRewards.js';
+import { fetchMonthSpend, partialSpendNote } from './sheetSpend.js';
 
-const SPEND_ACTIONS = new Set(['Added', 'Receipt Scan', 'Import', 'Updated', 'WhatsApp Receipt', 'Telegram Receipt']);
 const AMEX = 'American Express Blue Cash Preferred';
 
 function formatTimestamp(iso) {
@@ -28,8 +28,9 @@ function monthKeyOf(entry) {
   return d.toLocaleString('en-US', { month: 'short', year: 'numeric' });
 }
 
-export function CardsTab({ sheetId, accessToken, currencySymbol = '$', cards = [], settings = null }) {
+export function CardsTab({ sheetId, accessToken, monthName = '', currencySymbol = '$', cards = [], settings = null }) {
   const [entries, setEntries]       = useState([]);
+  const [failed, setFailed]         = useState([]);
   const [loading, setLoading]       = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [selectedCard, setSelectedCard] = useState('all');
@@ -39,7 +40,9 @@ export function CardsTab({ sheetId, accessToken, currencySymbol = '$', cards = [
     try {
       // Ensure the Cards Summary Sheet exists (no-op if already present)
       ensureCardsSummarySheet(sheetId, accessToken).catch(() => {});
-      setEntries(await fetchHistory(sheetId, accessToken));
+      const spend = await fetchMonthSpend(sheetId, accessToken, monthName, { fresh: isRefresh });
+      setEntries(spend.entries);
+      setFailed(spend.failed);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -48,9 +51,9 @@ export function CardsTab({ sheetId, accessToken, currencySymbol = '$', cards = [
 
   useEffect(() => { load(); }, [sheetId]);
 
-  // Only spend actions with a card set (June 2026 onwards)
+  // Only expenses with a card set (June 2026 onwards)
   const cardEntries = useMemo(() =>
-    entries.filter(e => SPEND_ACTIONS.has(e.action) && e.paymentMethod),
+    entries.filter(e => e.paymentMethod),
     [entries]
   );
 
@@ -76,7 +79,7 @@ export function CardsTab({ sheetId, accessToken, currencySymbol = '$', cards = [
     const list = selectedCard === 'all'
       ? cardEntries
       : cardEntries.filter(e => e.paymentMethod === selectedCard);
-    return [...list].sort((a, b) => 0); // already reverse-chronological from fetchHistory
+    return [...list].sort((a, b) => 0); // already newest first from fetchMonthSpend
   }, [cardEntries, selectedCard]);
 
   const rates = useMemo(() => getEffectiveRates(settings), [settings]);
@@ -139,6 +142,11 @@ export function CardsTab({ sheetId, accessToken, currencySymbol = '$', cards = [
           <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
         </button>
       </div>
+
+      {/* Some categories could not be read: say so rather than show low totals */}
+      {!loading && failed.length > 0 && (
+        <p className="text-xs font-semibold" style={{ color: 'var(--color-warning)' }}>{partialSpendNote(failed)}</p>
+      )}
 
       {/* Summary chips */}
       {!loading && activeCards.length > 0 && (

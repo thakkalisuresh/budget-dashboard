@@ -42,6 +42,9 @@ export const msgDuplicateSkipped = ({ amount, vendor, fx }) =>
   `⏭ ${usd(amount)} at ${vendor}${fxNote(fx)} looks like a duplicate of a charge just logged — skipped. ` +
   `Tap "Log it anyway" on Telegram if it was separate.`;
 
+export const msgRecurringLogged = ({ amount, vendor, fx, logged }) =>
+  `🔁 ${usd(amount)} at ${vendor}${fxNote(fx)} is already in as your recurring ${logged.vendor}, so it wasn't added again. Its date is updated.`;
+
 export const msgUnreadable = (field) => ({
   amount: "⚠️ Couldn't read the amount from that notification — nothing was logged.",
   merchant: "⚠️ Couldn't read the store name from that notification — nothing was logged.",
@@ -115,6 +118,12 @@ export const tgDuplicateNote = ({ vendor, amount, card, monthName, priorVendor, 
   (by === 'card'
     ? `Same amount on the same card arrived from another phone within 3 minutes. If it was a separate purchase, tap:`
     : `Same amount arrived from the same phone within 2 minutes. If it was a separate purchase, tap:`);
+
+/** Telegram text when a charge was already in as a recurring expense (button: Log it anyway). */
+export const tgRecurringLogged = ({ vendor, amount, card, fx, txDate, logged }) =>
+  `🔁 Already logged as a recurring expense\n` +
+  `${vendor} · ${usd(amount)}${fxNote(fx)}${card ? ` · ${card}` : ''}\n` +
+  `Matched ${logged.vendor} · ${usd(logged.amount)} in ${logged.category}, now dated ${txDate}. If this was a separate purchase, tap:`;
 
 /** Daily nudge for a parked category charge (buttons: kbCategoryConfirm, same as the original prompt). */
 export const tgCategoryNudge = ({ vendor, amount, card, monthName, txDate, suggested, parkedHours, fromEmail, storeMissing }) =>

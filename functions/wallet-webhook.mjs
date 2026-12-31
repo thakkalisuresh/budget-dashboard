@@ -13,7 +13,7 @@ import { resolveCategory } from './lib/_categorize.mjs';
 import { findDuplicates } from './lib/_duplicate-match.mjs';
 import { isCardIssuer, storeFromNotification, UNKNOWN_STORE } from './lib/_store-name.mjs';
 import { countWaiting, kbSplitPending } from './lib/_parked.mjs';
-import { appendExpense, generateUUID, getCurrentMonthSheetId, getUserSettingsByEmail, getRecentExpenses } from './lib/_sheets.mjs';
+import { appendExpense, generateUUID, getCurrentMonthSheetId, getUserSettingsByEmail, getRecentExpenses, matchRecurringCharge } from './lib/_sheets.mjs';
 import { getDb } from './lib/firestore.mjs';
 import { createBotStore } from './lib/bot-store.mjs';
 import { holdWrite, retryHeldWrites } from './lib/_held-writes.mjs';
@@ -22,7 +22,7 @@ import { resolvePromptChatId } from './lib/_household.mjs';
 import {
   msgWritten, msgWrittenDuplicate, msgNeedsCategory, msgSplitParked, msgUnreadable,
   msgNoSheet, msgWriteFailed, msgVendorDisabled, msgUnauthorized, tgCategoryPrompt,
-  msgDuplicateSkipped, tgDuplicateNote, msgConvertFailed, tgConvertFailed, fxNote,
+  msgDuplicateSkipped, msgRecurringLogged, tgDuplicateNote, tgRecurringLogged, msgConvertFailed, tgConvertFailed, fxNote,
   msgAmountPending, tgAmountPrompt, msgHeld, msgHeldNoSheet,
 } from './lib/_wallet-messages.mjs';
 import { matchesSplitVendor } from './lib/_item-categorizer.mjs';
@@ -210,7 +210,7 @@ async function parkZeroHold({ res, email, source, vendor, card, txDate, monthNam
  * no fall-through-to-write here if the send fails, and an unsent blob just
  * expires, whereas a sent button with no blob would be dead. Never throws.
  */
-async function notifyDuplicateSkipped({ store, email, source, vendor, amount, card, category, txDate, monthName, sheetId, priorVendor, ageSec, fx, by }) {
+async function notifyDuplicateSkipped({ store, email, source, vendor, amount, card, category, txDate, monthName, sheetId, priorVendor, ageSec, fx, by, recurring }) {
   try {
     const chatId = await resolvePromptChatId(email);
     if (!chatId) return;
@@ -225,7 +225,9 @@ async function notifyDuplicateSkipped({ store, email, source, vendor, amount, ca
     }, { ttlMs: DUP_BLOB_TTL_MS + 60 * 60 * 1000 });
     await sendPrompt(
       chatId,
-      tgDuplicateNote({ vendor, amount, card, monthName, priorVendor, ageSec, fx, by }),
+      recurring
+        ? tgRecurringLogged({ vendor, amount, card, fx, txDate, logged: recurring })
+        : tgDuplicateNote({ vendor, amount, card, monthName, priorVendor, ageSec, fx, by }),
       [[{ text: '➕ Log it anyway', callback_data: `DUPLOG:${id}` }]]
     );
   } catch (e) {
@@ -521,15 +523,17 @@ export const walletWebhook = onRequest(
     // LLM guess. This month's rows (also reused by the duplicate check below)
     // plus last month's, so history does not vanish on the 1st. Every failure
     // here fails OPEN to the LLM path, and a slow sheet cannot eat the 30 s budget.
+    let monthRows = null; // all of this month: its recurring rows are the oldest
     let recentRows = null;
     let history = [];
     try {
       const [current, previous] = await withTimeout(Promise.all([
-        sheetId && getRecentExpenses(sheetId, 100).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
+        sheetId && getRecentExpenses(sheetId, Infinity).catch(e => { console.warn('wallet-webhook: history read failed', e.message); return null; }),
         getPreviousMonthRows(monthName),
       ]), HISTORY_READ_MS);
-      recentRows = current;
-      history = [...(current || []), ...previous];
+      monthRows = current;
+      recentRows = current && current.slice(0, 100);
+      history = [...(recentRows || []), ...previous];
     } catch (e) {
       console.warn('wallet-webhook: vendor history unavailable (non-fatal)', e.message);
     }
@@ -623,6 +627,19 @@ export const walletWebhook = onRequest(
         catch (e) { await reportError('WAL-005', e, { step: 'release', vendor, amount }); }
       }
     };
+
+    // Already in the sheet as a recurring expense, added when the month was
+    // created: date that row and stop, before any question is asked about it.
+    const recurring = monthRows && await matchRecurringCharge({ vendor, amount, txDate, sheetId, monthName, recent: monthRows });
+    if (recurring) {
+      await settle();
+      await notifyDuplicateSkipped({ store: createBotStore(getDb()), email, source, vendor, amount, card, category: recurring.category, txDate, monthName, sheetId, fx, recurring });
+      res.status(200).json({
+        ok: true, skipped: true, reason: 'recurring_logged', vendor, amount,
+        message: msgRecurringLogged({ amount, vendor, fx, logged: recurring }),
+      });
+      return;
+    }
 
     // Set when a prompt was sent but its blob could not be parked; the write
     // below then goes ahead and this follow-up tells the user to ignore the buttons.

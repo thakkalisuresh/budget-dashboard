@@ -530,6 +530,7 @@ function Dashboard({ auth }) {
           <Suspense fallback={null}>
             <CardsTab
               sheetId={selectedSheetId}
+              monthName={selectedMonth?.name}
               accessToken={user.accessToken}
               currencySymbol={currencySymbol}
               cards={settings.cards || []}
@@ -543,6 +544,7 @@ function Dashboard({ auth }) {
           <Suspense fallback={null}>
             <SplitTab
               sheetId={selectedSheetId}
+              monthName={selectedMonth?.name}
               accessToken={user.accessToken}
               currencySymbol={currencySymbol}
               settings={settings}
@@ -854,6 +856,7 @@ function Dashboard({ auth }) {
           accessToken={user.accessToken}
           sheetId={selectedSheetId}
           monthName={selectedMonth?.name}
+          months={months}
           categories={expenses.map(e => e.name)}
           prefillCategory={typeof showAddDialog === 'object' ? showAddDialog.prefillCategory : null}
           prefillVendor={typeof showAddDialog === 'object' ? showAddDialog.prefillVendor || '' : ''}
@@ -861,9 +864,10 @@ function Dashboard({ auth }) {
           onClose={() => setShowAddDialog(false)}
           lockCategory={typeof showAddDialog === 'object' && !!showAddDialog.prefillCategory}
           onSuccess={(result) => {
-            invalidateLedger(selectedSheetId);
+            invalidateLedger(result?.sheetId || selectedSheetId);
             setRefreshKey(k => k + 1);
             if (result?.queued) {
+              if (result.sheetId !== selectedSheetId) return; // another month's totals
               setData(prev => prev.map(d => {
                 if (d.row[0] === result.category) {
                   const newActual    = (parseFloat(d.row[1]) || 0) + result.amount;

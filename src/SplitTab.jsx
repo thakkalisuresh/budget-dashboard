@@ -1,11 +1,10 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { Users, RefreshCw, Inbox, CreditCard, ChevronDown, ChevronRight } from 'lucide-react';
-import { fetchHistory, ensurePersonSplitSheet } from './sheetsApi.js';
+import { ensurePersonSplitSheet } from './sheetsApi.js';
 import { ownerForCard, ownerLabel, DEFAULT_CARD_OWNERS, DEFAULT_PEOPLE } from './cardOwners.js';
+import { fetchMonthSpend, partialSpendNote } from './sheetSpend.js';
 import { getEffectiveSheetMap } from './sheetHelpers.js';
 import { collectMethodlessRows, saveAssignments, buildCardOptions } from './backfillPaymentMethod.js';
-
-const SPEND_ACTIONS = new Set(['Added', 'Receipt Scan', 'Import', 'Updated', 'WhatsApp Receipt', 'Telegram Receipt']);
 
 const money = (n, sym) => `${sym}${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -196,8 +195,9 @@ function BackfillPanel({ sheetId, accessToken, currencySymbol, cards, onSaved })
   );
 }
 
-export function SplitTab({ sheetId, accessToken, currencySymbol = '$', settings = null }) {
+export function SplitTab({ sheetId, accessToken, monthName = '', currencySymbol = '$', settings = null }) {
   const [entries, setEntries]       = useState([]);
+  const [failed, setFailed]         = useState([]);
   const [loading, setLoading]       = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -209,7 +209,9 @@ export function SplitTab({ sheetId, accessToken, currencySymbol = '$', settings 
     try {
       // Build/refresh the per-month "By Person" sheet tab (no-op if unchanged)
       ensurePersonSplitSheet(sheetId, accessToken, cardOwners, people).catch(() => {});
-      setEntries(await fetchHistory(sheetId, accessToken));
+      const spend = await fetchMonthSpend(sheetId, accessToken, monthName, { fresh: isRefresh });
+      setEntries(spend.entries);
+      setFailed(spend.failed);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -223,7 +225,7 @@ export function SplitTab({ sheetId, accessToken, currencySymbol = '$', settings 
     const blank = () => ({ total: 0, count: 0, byCategory: {} });
     const acc = { me: blank(), wife: blank(), unassigned: blank() };
     for (const e of entries) {
-      if (!SPEND_ACTIONS.has(e.action) || !e.paymentMethod) continue;
+      if (!e.paymentMethod) continue;
       const owner = ownerForCard(e.paymentMethod, cardOwners) || 'unassigned';
       const bucket = acc[owner];
       const amt = e.amount ?? 0;
@@ -271,6 +273,11 @@ export function SplitTab({ sheetId, accessToken, currencySymbol = '$', settings 
             <div key={i} className="h-24 rounded-2xl animate-pulse" style={{ background: 'var(--sur-6)' }} />
           ))}
         </div>
+      )}
+
+      {/* Some categories could not be read: say so rather than show low totals */}
+      {!loading && failed.length > 0 && (
+        <p className="text-xs font-semibold" style={{ color: 'var(--color-warning)' }}>{partialSpendNote(failed)}</p>
       )}
 
       {/* Transactions the split can't attribute yet. Above everything else,

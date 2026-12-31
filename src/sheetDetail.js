@@ -2,14 +2,19 @@ import { apiFetch, fetchRaw } from './sheetApi.js';
 import { getEffectiveSheetMap, parseAmounts, uuidStart, detectV2, fuzzyNamesMatch, parseSheetDate } from './sheetHelpers.js';
 
 const _detailCache = new Map();
+// Reads under way, so views opening together share one request per tab.
+const _inFlight = new Map();
 const DETAIL_CACHE_TTL = 2 * 60 * 1000;
 
 export function invalidateDetailCache(sheetId, categoryName) {
   if (categoryName) {
     _detailCache.delete(`${sheetId}:${categoryName}`);
+    _inFlight.delete(`${sheetId}:${categoryName}`);
   } else {
-    for (const k of [..._detailCache.keys()]) {
-      if (k.startsWith(sheetId + ':')) _detailCache.delete(k);
+    for (const map of [_detailCache, _inFlight]) {
+      for (const k of [...map.keys()]) {
+        if (k.startsWith(sheetId + ':')) map.delete(k);
+      }
     }
   }
 }
@@ -19,6 +24,19 @@ export async function fetchDetailRows(categoryName, accessToken, sheetId, monthN
   const cached = _detailCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < DETAIL_CACHE_TTL) return cached.data;
 
+  let read = _inFlight.get(cacheKey);
+  if (!read) {
+    read = readDetailRows(categoryName, accessToken, sheetId, monthName).then(data => {
+      // Skip the cache if a write invalidated it while this was being read.
+      if (_inFlight.get(cacheKey) === read) _detailCache.set(cacheKey, { data, ts: Date.now() });
+      return data;
+    }).finally(() => { if (_inFlight.get(cacheKey) === read) _inFlight.delete(cacheKey); });
+    _inFlight.set(cacheKey, read);
+  }
+  return read;
+}
+
+async function readDetailRows(categoryName, accessToken, sheetId, monthName) {
   const config = getEffectiveSheetMap()[categoryName];
   if (!config) return [];
 
@@ -43,7 +61,6 @@ export async function fetchDetailRows(categoryName, accessToken, sheetId, monthN
         const uuids = amounts.map((_, i) => String(row[legacyUuidCol + i] || ''));
         result.push({ rowIndex: j + 2, description: String(desc), amounts, uuids, date: '', _v2: false });
       });
-      _detailCache.set(cacheKey, { data: result, ts: Date.now() });
       return result;
     }
   }
@@ -74,7 +91,6 @@ export async function fetchDetailRows(categoryName, accessToken, sheetId, monthN
     result.push({ rowIndex: j + 2, description: String(desc), amounts, uuids, date, paymentMethod, bookingMethod, _v2: isV2 });
   });
 
-  _detailCache.set(cacheKey, { data: result, ts: Date.now() });
   return result;
 }
 

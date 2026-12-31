@@ -15,7 +15,8 @@ vi.mock('firebase-admin/firestore', () => ({
 vi.stubEnv('WALLET_WEBHOOK_SECRET', 'test-wallet-secret');
 
 // Shared mock state (hoisted so the vi.mock factories can close over it).
-const { activityMock, extractMock, appendMock, sheetIdMock, webpushSend, getSettingsMock, telegramSend, splitStore, ctl, recentMock, reportErrorMock, convertMock } = vi.hoisted(() => ({
+const { activityMock, extractMock, appendMock, sheetIdMock, webpushSend, getSettingsMock, telegramSend, splitStore, ctl, recentMock, reportErrorMock, convertMock, recurringMock } = vi.hoisted(() => ({
+  recurringMock: vi.fn(async () => null),
   activityMock: vi.fn(async () => {}),
   convertMock: vi.fn(),
   reportErrorMock: vi.fn(async () => {}),
@@ -58,6 +59,7 @@ vi.mock('../../functions/lib/_sheets.mjs', () => ({
   // inside that check, get swallowed as non-fatal, and silently skip the
   // dedup path entirely — so #60's wallet half was never actually exercised.
   getRecentExpenses: (...args) => recentMock(...args),
+  matchRecurringCharge: (...args) => recurringMock(...args),
   // Default: no per-user settings (no disabled/split vendors). Tests that need
   // these override the mock via getSettingsMock.
   getUserSettingsByEmail: (...args) => getSettingsMock(...args),
@@ -153,6 +155,7 @@ beforeEach(() => {
   getSettingsMock.mockReset().mockResolvedValue({});
   telegramSend.mockReset().mockResolvedValue({ ok: true });
   recentMock.mockReset().mockResolvedValue([]);
+  recurringMock.mockReset().mockResolvedValue(null);
   reportErrorMock.mockReset().mockResolvedValue(undefined);
   activityMock.mockReset().mockResolvedValue(undefined);
   // Units per USD, same shape as the real converter (amount / rate, rounded to cents).
@@ -2033,5 +2036,34 @@ describe('the store name of a wallet notification', () => {
   it('still rejects a notification with no store and no amount', async () => {
     extractMock.mockResolvedValue(parsed({ store_name: null, total_amount: null }));
     expect((await amex('American Express')).status).toBe(400);
+  });
+});
+
+describe('wallet-webhook — a charge already in as a recurring expense', () => {
+  const body = { ...validBody, merchant: 'Streamboxcombill', amount: 8.00, date: '2026-10-14' };
+
+  beforeEach(() => {
+    vi.stubEnv('TELEGRAM_BOT_TOKEN', 'test-bot-token');
+    vi.stubEnv('TELEGRAM_EMAIL_MAP', `${validBody.email}:111222333`);
+    extractMock.mockResolvedValue({ ok: true, data: { reward_category: 'Misc', store_name: 'Streamboxcombill' } });
+    recurringMock.mockResolvedValue({ category: 'Entertainment', vendor: 'Streambox', amount: 8.00 });
+  });
+
+  it('is not added again, asks nothing, and offers Log it anyway', async () => {
+    const res = await call(req({ body }));
+    expect(res.json).toMatchObject({ ok: true, skipped: true, reason: 'recurring_logged' });
+    expect(appendMock).not.toHaveBeenCalled();
+    expect(recurringMock).toHaveBeenCalledWith(expect.objectContaining({ vendor: 'Streamboxcombill', amount: 8.00, txDate: '2026-10-14', sheetId: 'sheet-abc' }));
+    expect(telegramSend).toHaveBeenCalledTimes(1);
+    const [, text, keyboard] = telegramSend.mock.calls[0];
+    expect(text).toContain('Already logged as a recurring expense');
+    expect(keyboard[0][0].callback_data).toMatch(/^DUPLOG:/);
+    const [parked] = [...splitStore.data].filter(([k]) => k.startsWith('dup_skipped:')).map(([, v]) => v);
+    expect(parked).toMatchObject({ vendor: 'Streamboxcombill', amount: 8.00, category: 'Entertainment' });
+  });
+
+  it('looks at the whole month, since recurring rows are its oldest', async () => {
+    await call(req({ body }));
+    expect(recentMock).toHaveBeenCalledWith('sheet-abc', Infinity);
   });
 });

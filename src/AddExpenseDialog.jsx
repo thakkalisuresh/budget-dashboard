@@ -7,6 +7,7 @@ import { applySmartRules, applyCardRules } from './smartRules.js';
 import { DEFAULT_SETTINGS } from './useSettings.js';
 import { resolveMCC } from './vendorMCC.js';
 import { txNoteKey } from './transactionNotes.js';
+import { monthForDate, saveMonthNote } from './monthList.js';
 import { useBusyWhile } from './busyRegistry.js';
 
 const CSR = 'Chase Sapphire Reserve';
@@ -29,11 +30,12 @@ const VENDOR_EXAMPLES = {
   'Wi-Fi':         'e.g. Comcast, AT&T…',
 };
 
-export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onSuccess, categories: categoriesProp, onSaveRecurring, onSaveSplitPlan, onSaveTransactionNote, onInvestContribution, smartRules = [], cardRules = [], cards = DEFAULT_SETTINGS.cards, prefillCategory = null, lockCategory = false, prefillVendor = '', prefillAmount = '', geoTagEnabled = false, geoPrivacyBlur = true, currencySymbol = '$' }) {
+export function AddExpenseDialog({ accessToken, sheetId, monthName, months = [], onClose, onSuccess, categories: categoriesProp, onSaveRecurring, onSaveSplitPlan, onSaveTransactionNote, onInvestContribution, smartRules = [], cardRules = [], cards = DEFAULT_SETTINGS.cards, prefillCategory = null, lockCategory = false, prefillVendor = '', prefillAmount = '', geoTagEnabled = false, geoPrivacyBlur = true, currencySymbol = '$' }) {
   // This dialog only exists while it's open, and everything in it is unsaved —
   // hold the update gate back so a deploy can't reload a half-typed expense away.
   useBusyWhile(true);
 
+  const openMonth = { sheetId, name: monthName };
   const categoryList = categoriesProp?.length ? categoriesProp : CATEGORIES;
   const [category, setCategory]         = useState(prefillCategory || '');
   const [vendor, setVendor]             = useState(prefillVendor);
@@ -42,7 +44,13 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
   const [cardHint, setCardHint]           = useState(false); // card auto-filled by a rule
   const [bookingMethod, setBookingMethod] = useState('');    // '' = portal (default), 'direct'
   const [amount, setAmount]             = useState(prefillAmount);
-  const [txDate, setTxDate]             = useState(todayIso);
+  const [txDate, setTxDate]             = useState(() => {
+    // The date decides the month, so in another month today would be a wrong guess: ask.
+    const today = todayIso();
+    return monthForDate(months, today, openMonth).sheetId === sheetId ? today : '';
+  });
+  const saveMonth = monthForDate(months, txDate, openMonth);
+  const monthNote = saveMonthNote(months, txDate, openMonth);
   const [isNonMonthly, setIsNonMonthly] = useState(false);
   const [isRecurring, setIsRecurring]   = useState(false);
   const [isSplit, setIsSplit]           = useState(false);
@@ -218,7 +226,7 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
     return { vendor: installmentLabel(vendor.trim(), 1, n), amount: computeInstallments(amt, n)[0], source: 'split' };
   };
   const buildPlan = (amt) => markPlaced(
-    makeSplitPlan({ category, vendor: vendor.trim(), totalAmount: amt, installments: splitMonths(), card: paymentMethod, startMonth: monthName }),
+    makeSplitPlan({ category, vendor: vendor.trim(), totalAmount: amt, installments: splitMonths(), card: paymentMethod, startMonth: saveMonth.name }),
     1,
   );
 
@@ -229,31 +237,31 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
     setDupWarning(false);
     try {
       const effectiveBM = (paymentMethod === CSR && TRAVEL_MCCS.has(resolveMCC(vendor.trim(), category))) ? bookingMethod : '';
-      const result = await addOrUpdateExpense(category, w.vendor, w.amount, accessToken, sheetId, monthName, w.source, txDate, paymentMethod, effectiveBM);
+      const result = await addOrUpdateExpense(category, w.vendor, w.amount, accessToken, saveMonth.sheetId, saveMonth.name, w.source, txDate, paymentMethod, effectiveBM);
       if (result?.queued) {
         if (isSplit) onSaveSplitPlan?.(buildPlan(amt));
         else if (isRecurring) onSaveRecurring?.({ category, vendor: vendor.trim(), amount: amt });
         setQueued(true);
         setSaving(false);
-        onSuccess?.({ queued: true, category, vendor: w.vendor, amount: w.amount });
+        onSuccess?.({ queued: true, sheetId: saveMonth.sheetId, category, vendor: w.vendor, amount: w.amount });
         setTimeout(onClose, 1800);
         return;
       }
       if (isSplit) onSaveSplitPlan?.(buildPlan(amt));
-      else if (isNonMonthly) await markNonMonthly(sheetId, accessToken, vendor.trim(), amt);
+      else if (isNonMonthly) await markNonMonthly(saveMonth.sheetId, accessToken, vendor.trim(), amt);
       if (!isSplit && isRecurring) onSaveRecurring?.({ category, vendor: vendor.trim(), amount: amt });
       // Mirror Investment-category spend into the Invest tab (fire-and-forget)
       if (category === 'Investment') onInvestContribution?.({ vendor: vendor.trim(), amount: w.amount, txDate });
       // Save transaction note/tags/location if provided
       if ((txNote.trim() || txTags.length > 0 || geoLocation) && onSaveTransactionNote) {
-        const key = txNoteKey(sheetId, category, w.vendor, w.amount);
+        const key = txNoteKey(saveMonth.sheetId, category, w.vendor, w.amount);
         onSaveTransactionNote(key, {
           note: txNote.trim(),
           tags: txTags,
           ...(geoLocation ? { location: { ...geoLocation, vendor: w.vendor, category, amount: w.amount } } : {}),
         });
       }
-      onSuccess?.();
+      onSuccess?.({ sheetId: saveMonth.sheetId });
       onClose();
     } catch (err) {
       setError(err.message || 'Something went wrong. Please try again.');
@@ -269,26 +277,26 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
     setDupWarning(false);
     try {
       const effectiveBM = (paymentMethod === CSR && TRAVEL_MCCS.has(resolveMCC(vendor.trim(), category))) ? bookingMethod : '';
-      const result = await addOrUpdateExpense(category, w.vendor, w.amount, accessToken, sheetId, monthName, w.source, txDate, paymentMethod, effectiveBM);
+      const result = await addOrUpdateExpense(category, w.vendor, w.amount, accessToken, saveMonth.sheetId, saveMonth.name, w.source, txDate, paymentMethod, effectiveBM);
       if (result?.queued) {
         if (isSplit) onSaveSplitPlan?.(buildPlan(amt));
         else if (isRecurring) onSaveRecurring?.({ category, vendor: vendor.trim(), amount: amt });
-        onSuccess?.({ queued: true, category, vendor: w.vendor, amount: w.amount });
+        onSuccess?.({ queued: true, sheetId: saveMonth.sheetId, category, vendor: w.vendor, amount: w.amount });
       } else {
         if (isSplit) onSaveSplitPlan?.(buildPlan(amt));
-        else if (isNonMonthly) await markNonMonthly(sheetId, accessToken, vendor.trim(), amt);
+        else if (isNonMonthly) await markNonMonthly(saveMonth.sheetId, accessToken, vendor.trim(), amt);
         if (!isSplit && isRecurring) onSaveRecurring?.({ category, vendor: vendor.trim(), amount: amt });
         if (category === 'Investment') onInvestContribution?.({ vendor: vendor.trim(), amount: w.amount, txDate });
         // Save transaction note/tags/location if provided
         if ((txNote.trim() || txTags.length > 0 || geoLocation) && onSaveTransactionNote) {
-          const key = txNoteKey(sheetId, category, w.vendor, w.amount);
+          const key = txNoteKey(saveMonth.sheetId, category, w.vendor, w.amount);
           onSaveTransactionNote(key, {
             note: txNote.trim(),
             tags: txTags,
             ...(geoLocation ? { location: { ...geoLocation, vendor: w.vendor, category, amount: w.amount } } : {}),
           });
         }
-        onSuccess?.();
+        onSuccess?.({ sheetId: saveMonth.sheetId });
       }
       // Reset for next entry — keep category, date, and paymentMethod
       setVendor('');
@@ -323,11 +331,12 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
     if (!vendor.trim()) { setError('Please enter a vendor name.');                  submittingRef.current = false; return; }
     const amt = parseFloat(amount);
     if (!amt || amt <= 0) { setError('Please enter a valid amount greater than 0.'); submittingRef.current = false; return; }
+    if (!txDate)        { setError('Please pick the transaction date.');            submittingRef.current = false; return; }
 
     // Duplicate check — skipped for a split, whose "Vendor 1/N" row is always new
     if (!isSplit) {
       setSaving(true);
-      const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, sheetId);
+      const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, saveMonth.sheetId);
       setSaving(false);
       if (isDuplicate) { setDupWarning(true); submittingRef.current = false; return; }
     }
@@ -512,10 +521,15 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
               <input
                 type="date"
                 value={txDate}
-                onChange={e => setTxDate(e.target.value || todayIso())}
+                onChange={e => { setTxDate(e.target.value); setDupWarning(false); }}
                 className={inputCls}
                 style={inputStyle}
               />
+              {(monthNote || !txDate) && (
+                <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>
+                  {monthNote || 'The date decides which month this goes into.'}
+                </p>
+              )}
             </div>
 
             {/* Payment method */}
@@ -834,7 +848,8 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
                     if (!vendor.trim()) { setError('Please enter a vendor name.');                  return; }
                     const amt = parseFloat(amount);
                     if (!amt || amt <= 0) { setError('Please enter a valid amount greater than 0.'); return; }
-                    const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, sheetId);
+                    if (!txDate)        { setError('Please pick the transaction date.');            return; }
+                    const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, saveMonth.sheetId);
                     if (isDuplicate) { setDupWarning(true); return; }
                     await doSaveAndAnother();
                   }}

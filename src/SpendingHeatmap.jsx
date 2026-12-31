@@ -1,8 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { fetchHistory } from './sheetsApi.js';
+import { fetchMonthSpend, partialSpendNote } from './sheetSpend.js';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-
-const SPEND_ACTIONS = new Set(['Added', 'Receipt Scan', 'Import', 'Updated', 'WhatsApp Receipt', 'Telegram Receipt']);
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_NAMES = [
@@ -19,12 +17,13 @@ function parseMonthLabel(label) {
   return { year: parseInt(m[2]), month: idx };
 }
 
-async function fetchDailyTotals(sheetId, accessToken, year, month) {
+async function fetchDailyTotals(sheetId, accessToken, monthName, year, month) {
   const dailyMap = {};
+  let failed = [];
   try {
-    const entries = await fetchHistory(sheetId, accessToken);
-    entries.forEach(entry => {
-      if (!SPEND_ACTIONS.has(entry.action)) return;
+    const spend = await fetchMonthSpend(sheetId, accessToken, monthName);
+    failed = spend.failed;
+    spend.entries.forEach(entry => {
       const date = entry.txDate;
       if (!date) return;
       const [y, mo] = date.split('-').map(Number);
@@ -34,8 +33,10 @@ async function fetchDailyTotals(sheetId, accessToken, year, month) {
       }
     });
   } catch { /* non-fatal */ }
-  return dailyMap;
+  return { dailyMap, failed };
 }
+
+const NO_TOTALS = { dailyMap: {}, failed: [] };
 
 function buildCalendar(year, month) {
   const firstDay = new Date(year, month, 1).getDay();
@@ -95,14 +96,14 @@ export function SpendingHeatmap({ sheetId, accessToken, currencySymbol = '$', mo
     if (!target || !cacheKey || cache[cacheKey] !== undefined) return;
     let cancelled = false;
     setLoading(true);
-    fetchDailyTotals(sheetId, accessToken, target.year, target.month)
+    fetchDailyTotals(sheetId, accessToken, monthName, target.year, target.month)
       .then(data => { if (!cancelled) setCache(prev => ({ ...prev, [cacheKey]: data })); })
-      .catch(() => { if (!cancelled) setCache(prev => ({ ...prev, [cacheKey]: {} })); })
+      .catch(() => { if (!cancelled) setCache(prev => ({ ...prev, [cacheKey]: { dailyMap: {}, failed: [] } })); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [cacheKey, sheetId, accessToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const dailyTotals = cache[cacheKey] || {};
+  const { dailyMap: dailyTotals, failed } = cache[cacheKey] || NO_TOTALS;
   const cells = useMemo(() => target ? buildCalendar(target.year, target.month) : [], [target]);
   const maxAmount = useMemo(
     () => Math.max(1, ...Object.values(dailyTotals)),
@@ -175,6 +176,10 @@ export function SpendingHeatmap({ sheetId, accessToken, currencySymbol = '$', mo
           </button>
         </div>
       </div>
+
+      {failed.length > 0 && (
+        <p className="text-xs font-semibold" style={{ color: 'var(--color-warning)' }}>{partialSpendNote(failed)}</p>
+      )}
 
       {/* Day-of-week labels */}
       <div
