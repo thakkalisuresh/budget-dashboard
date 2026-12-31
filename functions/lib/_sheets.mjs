@@ -5,6 +5,7 @@
  */
 import { getAccessToken, copyFile, shareWithEmails } from './_drive.mjs';
 import { APP_TZ, currentMonthName, currentMonthYear, localToday } from './_time.mjs';
+import { AMOUNT_EPSILON, fuzzyNamesMatch } from './_duplicate-match.mjs';
 import { MEMORY_SHEET, MEMORY_HEADER, reduceMemoryRows } from './_item-memory.mjs';
 
 const SHEETS_API    = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -114,9 +115,10 @@ export async function getCurrentMonthSheetId(monthName) {
 
 /**
  * Pass `uuid` to make a retry safe: a uuid already in the sheet is not written again.
+ * `action` names the History entry when it isn't a receipt (see RECURRING_ACTION).
  * Without a `sheetId` (the caller's own lookup was refused) it is looked up from `monthName`.
  */
-export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '', uuid = generateUUID(amount) }) {
+export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '', uuid = generateUUID(amount), action }) {
   const tab = tabFor(category);
   if (!tab) throw new Error(`Unknown category: ${category}`);
   sheetId = sheetId || await getCurrentMonthSheetId(monthName);
@@ -174,7 +176,7 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
   if (!written) return { uuid, row, sheetId };
 
   await appendHistory(sheetId, {
-    action: `${channelLabel} Receipt`,
+    action: action || `${channelLabel} Receipt`,
     category,
     vendor,
     amount,
@@ -261,6 +263,11 @@ export async function getTotals(sheetId) {
  */
 export const DELETED_ACTION = 'Deleted';
 
+/** A recurring expense logged ahead of its charge. The web app writes it too (historyActions.js). */
+export const RECURRING_ACTION = 'Recurring';
+/** The real charge for that row has arrived, so the next one is a separate purchase. */
+const RECURRING_CHARGED_ACTION = 'Recurring Charged';
+
 export async function getRecentExpenses(sheetId, limit = 10) {
   const range = encodeURIComponent("'History'!A:J");
   const data = await sheetsRequest(sheetId, `/values/${range}?valueRenderOption=UNFORMATTED_VALUE`);
@@ -296,6 +303,11 @@ export async function getRecentExpenses(sheetId, limit = 10) {
     .filter(e => e.uuid && (e.amount || e.action === DELETED_ACTION))
     .reverse();
 
+  // Rows created as a recurring expense whose real charge hasn't arrived yet.
+  const uuidsWith = (action) => new Set(mapped.filter(e => e.action === action).map(e => e.uuid));
+  const recurring = uuidsWith(RECURRING_ACTION);
+  for (const uuid of uuidsWith(RECURRING_CHARGED_ACTION)) recurring.delete(uuid);
+
   // The History log is append-only, so an edited expense appears as a later
   // row with the same uuid. Keep the newest occurrence per uuid.
   const seen = new Set();
@@ -305,7 +317,7 @@ export async function getRecentExpenses(sheetId, limit = 10) {
     seen.add(e.uuid);   // claim the uuid BEFORE the delete check, so an older
                         // entry for it cannot resurrect a deleted expense
     if (e.action === DELETED_ACTION) continue;
-    deduped.push(e);
+    deduped.push(recurring.has(e.uuid) ? { ...e, awaitingCharge: true } : e);
   }
   return deduped.slice(0, limit);
 }
@@ -355,6 +367,57 @@ async function locateExpenseRow({ category, uuid, sheetId }) {
 /** Is this expense still on the sheet, in whatever category it now lives? */
 export async function expenseRowExists({ category, uuid, sheetId }) {
   return (await locateExpenseRow({ category, uuid, sheetId })).rowIndex !== -1;
+}
+
+/** Names a merchant bills under that share no word with the name people file it as. */
+const BILLED_AS = [['claude', 'anthropic']];
+
+function sameMerchant(a, b) {
+  if (fuzzyNamesMatch(a, b)) return true;
+  const has = (name, word) => String(name || '').toLowerCase().includes(word);
+  return BILLED_AS.some(([x, y]) => (has(a, x) && has(b, y)) || (has(a, y) && has(b, x)));
+}
+
+/** Tax or a small price change moves a subscription by cents: allow 2%, at most $1. */
+const recurringTolerance = (amount) => Math.max(AMOUNT_EPSILON, Math.min(1, amount * 0.02));
+
+/**
+ * A new month's sheet starts with the recurring expenses already in it, so the
+ * real charge later that month must not be added again. When one is waiting for
+ * this charge, give its row the real date and return it; otherwise return null
+ * and the caller logs the charge as usual. Never throws, for the same reason.
+ *
+ * `recent` is getRecentExpenses' output for the whole month, read here if absent.
+ */
+export async function matchRecurringCharge({ uuid, vendor, amount, txDate, sheetId, monthName, recent }) {
+  try {
+    sheetId = sheetId || await getCurrentMonthSheetId(monthName);
+    recent = recent || await getRecentExpenses(sheetId, Infinity);
+    if (uuid && recent.some(e => e.uuid === uuid)) return null; // already logged by an earlier attempt
+
+    for (const e of recent.filter(r => r.awaitingCharge && sameMerchant(r.vendor, vendor))) {
+      const { sheetTab, rowIndex } = await locateExpenseRow({ category: e.category, uuid: e.uuid, sheetId });
+      if (rowIndex === -1) continue;
+      // The row, not History: the amount may have been edited since.
+      const cell = (ref) => encodeURIComponent(`'${escapeSheetRef(sheetTab)}'!${ref}`);
+      const row = rowIndex + 1;
+      const [logged] = (await sheetsRequest(sheetId, `/values/${cell(`C${row}:E${row}`)}?valueRenderOption=UNFORMATTED_VALUE`)).values || [];
+      if (typeof logged?.[2] !== 'number' || Math.abs(logged[2] - amount) > recurringTolerance(logged[2])) continue;
+
+      await sheetsRequest(sheetId, `/values/${cell(`C${row}`)}?valueInputOption=RAW`, {
+        method: 'PUT',
+        body: JSON.stringify({ values: [[txDate]] }),
+      });
+      await appendHistory(sheetId, {
+        action: RECURRING_CHARGED_ACTION, category: sheetTab, vendor: logged[1], amount: logged[2],
+        uuid: e.uuid, txDate, channel: 'wallet', details: `Charged as ${vendor} $${Number(amount).toFixed(2)}`,
+      });
+      return { category: sheetTab, vendor: logged[1], amount: logged[2] };
+    }
+  } catch (e) {
+    console.warn('matchRecurringCharge failed, logging the charge as usual:', e?.message);
+  }
+  return null;
 }
 
 /**

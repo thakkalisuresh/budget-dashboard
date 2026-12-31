@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createFakeDb } from './helpers/fake-firestore.js';
 
-const { appendMock, sendMock } = vi.hoisted(() => ({
+const { appendMock, sendMock, recurringMock } = vi.hoisted(() => ({
+  recurringMock: vi.fn(async () => null),
   appendMock: vi.fn(),
   sendMock: vi.fn(async () => ({ ok: true })),
 }));
@@ -9,7 +10,7 @@ vi.mock('firebase-admin/firestore', () => ({
   FieldPath: { documentId: () => '__name__' },
   Timestamp: { fromMillis: (ms) => ({ ms }) },
 }));
-vi.mock('../../functions/lib/_sheets.mjs', () => ({ appendExpense: appendMock }));
+vi.mock('../../functions/lib/_sheets.mjs', () => ({ appendExpense: appendMock, matchRecurringCharge: recurringMock }));
 vi.mock('../../functions/lib/_telegram.mjs', () => ({ sendMessage: sendMock }));
 
 const { createBotStore } = await import('../../functions/lib/bot-store.mjs');
@@ -76,6 +77,14 @@ describe('retryHeldWrites', () => {
     appendMock.mockRejectedValueOnce(new Error('Sheets API (403)'));
     expect(await retryHeldWrites(store, {})).toEqual({ saved: 1, stillHeld: 1 });
     expect(await retryHeldWrites(store, {})).toEqual({ saved: 1, stillHeld: 0 });
+  });
+
+  it('clears a charge the new month already holds as a recurring expense, without adding it', async () => {
+    await holdWrite(store, charge(), {});
+    recurringMock.mockResolvedValueOnce({ category: 'Grocery', vendor: "Trader Joe's", amount: 37.4 });
+    expect(await retryHeldWrites(store, {})).toEqual({ saved: 1, stillHeld: 0 });
+    expect(appendMock).not.toHaveBeenCalled();
+    expect(data.size).toBe(0);
   });
 
   it('two retries at the same time write once', async () => {

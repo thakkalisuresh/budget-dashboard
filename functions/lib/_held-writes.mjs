@@ -10,7 +10,7 @@
  * The uuid is fixed before the first attempt. appendExpense skips a uuid that is
  * already in the sheet, so a write that landed but reported failure is not doubled.
  */
-import { appendExpense } from './_sheets.mjs';
+import { appendExpense, matchRecurringCharge } from './_sheets.mjs';
 import { sendMessage } from './_telegram.mjs';
 import { tgHeld, tgHeldSaved, tgHeldStuck } from './_wallet-messages.mjs';
 
@@ -49,7 +49,8 @@ export async function retryHeldWrites(store, { chatId, limit = 5, reportStuck = 
     try {
       // Re-read under the claim: another run may have saved it since the list.
       if (await store.get(key, { type: 'json' })) {
-        await appendExpense(charge);
+        // The month may have been created since, with this charge as a recurring expense.
+        if (!await matchRecurringCharge(charge)) await appendExpense(charge);
         await store.delete(key);
         saved.push(charge);
       }

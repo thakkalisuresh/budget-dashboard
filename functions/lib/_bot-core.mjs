@@ -14,7 +14,7 @@ import {
   getCurrentMonthSheetId, appendExpense, deleteExpenseByUUID, updateExpenseAmountByUUID,
   getTotals, getRecentExpenses, writeSalaryAmount, writeBudgetAmount,
   addCategory, checkMonthExists, getLatestMonthData, getUserSettings,
-  createMonth, addSmartRule, generateUUID, expenseRowExists,
+  createMonth, addSmartRule, generateUUID, expenseRowExists, RECURRING_ACTION,
   getItemMemory, appendItemMemory, mergeTransactionNotes, memoryUserId,
 } from './_sheets.mjs';
 import { convertToUSD } from './_currency.mjs';
@@ -3139,6 +3139,7 @@ async function handleNewMonthWizard(ctx, text, wizard) {
             sheetId: wizard.createdSheetId,
             monthName: wizard.monthName,
             channel: ctx.channel,
+            action: RECURRING_ACTION,
           });
           logged++;
         } catch (e) {
