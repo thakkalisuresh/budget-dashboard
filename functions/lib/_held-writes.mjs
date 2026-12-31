@@ -1,5 +1,6 @@
 /**
- * Wallet charges Google Sheets refused to save, held until it accepts them.
+ * Wallet charges that could not be saved (Google refused, or the month or category
+ * tab does not exist yet), held until they can be.
  *
  * Nobody re-sends a bank notification, so a refused write used to lose the
  * charge (December 2026: full Google storage made every sheet read-only and five
@@ -24,11 +25,11 @@ async function notify(chatId, text) {
 }
 
 /** Hold a charge. Throws only if it could not be stored, i.e. it really is lost. */
-export async function holdWrite(store, charge, { chatId } = {}) {
+export async function holdWrite(store, charge, { chatId, reason } = {}) {
   await store.setJSON(`${HELD_PREFIX}${charge.uuid}`, { ...charge, createdAt: new Date().toISOString() });
   // One message per outage, not one per charge: the phone banner covers each one.
   const { blobs } = await store.list({ prefix: HELD_PREFIX, limit: 2 }).catch(() => ({ blobs: [] }));
-  if (blobs.length <= 1) await notify(chatId, tgHeld(charge));
+  if (blobs.length <= 1) await notify(chatId, tgHeld(charge, reason));
 }
 
 /** Try to save held charges, oldest first. A failure leaves that charge held. */

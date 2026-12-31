@@ -1,11 +1,11 @@
 /**
- * Wallet charges waiting on an answer in Telegram: a category, a receipt or a
- * final amount. None of them is in a sheet yet, so dropping one loses it.
+ * Charges waiting on an answer in Telegram: a category, a receipt, a final
+ * amount, or the rest of a split. None of them is in a sheet yet, so dropping one loses it.
  */
 import { AMOUNT_PENDING_PREFIX } from './_amount-pending.mjs';
 
 const waitingPrefixes = (chatId) => [
-  `category_pending:${chatId}:`, `split_pending:${chatId}:`, `${AMOUNT_PENDING_PREFIX}${chatId}:`,
+  `category_pending:${chatId}:`, `split_pending:${chatId}:`, `split_confirm:${chatId}:`, `${AMOUNT_PENDING_PREFIX}${chatId}:`,
 ];
 
 async function waitingKeys(store, chatId) {

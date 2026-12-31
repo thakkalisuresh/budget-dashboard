@@ -4,7 +4,7 @@
  * Files in lib/ are shared modules, not standalone deployed functions.
  */
 import { getAccessToken, copyFile, shareWithEmails } from './_drive.mjs';
-import { currentMonthName } from './_time.mjs';
+import { APP_TZ, currentMonthName, currentMonthYear, localToday } from './_time.mjs';
 import { MEMORY_SHEET, MEMORY_HEADER, reduceMemoryRows } from './_item-memory.mjs';
 
 const SHEETS_API    = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -42,6 +42,17 @@ const SHEET_MAP = {
   'Holiday':       { sheet: 'Holiday' },
   'Wi-Fi':         { sheet: 'Wi-Fi' },
 };
+
+/** The tab a category lives on. A custom category's tab carries its own name. */
+const tabFor = (category) => SHEET_MAP[category]?.sheet || String(category || '').trim();
+
+/** Run `fn` holding the tab's write lock (loaded lazily: it needs firebase-admin). */
+async function withLock(sheetId, tab, fn) {
+  let lock;
+  try { lock = (await import('./_sheet-lock.mjs')).withTabLock; }
+  catch (e) { console.warn('sheets: write lock unavailable', e?.message); return await fn(); }
+  return await lock(sheetId, tab, fn);
+}
 
 export function generateUUID(amount) {
   const cents  = Math.round(Math.abs(amount) * 100);
@@ -106,20 +117,17 @@ export async function getCurrentMonthSheetId(monthName) {
  * Without a `sheetId` (the caller's own lookup was refused) it is looked up from `monthName`.
  */
 export async function appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod = '', channel = 'whatsapp', bookingMethod = '', uuid = generateUUID(amount) }) {
-  const config = SHEET_MAP[category];
-  if (!config) throw new Error(`Unknown category: ${category}`);
+  const tab = tabFor(category);
+  if (!tab) throw new Error(`Unknown category: ${category}`);
   sheetId = sheetId || await getCurrentMonthSheetId(monthName);
   const channelLabel = channel === 'telegram' ? 'Telegram' : 'WhatsApp';
 
-  const now = new Date();
   const month = monthName
     ? monthName.split(' ')[0]
-    : now.toLocaleString('en-US', { month: 'short' });
-  const year = monthName
-    ? parseInt(monthName.split(' ')[1]) || now.getFullYear()
-    : now.getFullYear();
+    : new Date().toLocaleString('en-US', { month: 'short', timeZone: APP_TZ });
+  const year = (monthName && parseInt(monthName.split(' ')[1])) || currentMonthYear().year;
 
-  const dateVal = txDate || now.toISOString().slice(0, 10);
+  const dateVal = txDate || localToday();
 
   // V2 schema: Travel/Holiday get 8 cols (col G = bookingMethod, col H = uuid);
   // all other categories get 7 cols (col G = uuid). UUID is always last.
@@ -128,26 +136,42 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
     ? [month, year, dateVal, safeString(vendor), amount, safeString(paymentMethod || ''), safeString(bookingMethod || ''), uuid]
     : [month, year, dateVal, safeString(vendor), amount, safeString(paymentMethod || ''), uuid];
 
-  // Find the last row that has actual data (vendor or amount) rather than using
-  // values.length, which counts formula-only rows returned by the FORMULA render
-  // mode even when they appear visually empty (e.g. =SUM(...) in a totals row).
-  const dataRange = encodeURIComponent(`'${config.sheet}'!A:H`);
-  const rowsData  = await sheetsRequest(sheetId, `/values/${dataRange}?valueRenderOption=FORMULA`);
-  const rows      = rowsData.values || [];
-  if (rows.some(r => r?.includes(uuid))) return { uuid, row, sheetId };
-  let lastDataIdx = 0;
-  for (let i = rows.length - 1; i >= 1; i--) {
-    const r = rows[i];
-    if (r && (r[3] || r[4])) { lastDataIdx = i; break; }
-  }
-  const nextRow = lastDataIdx + 2;
-  const endCol    = isTravelCat ? 'H' : 'G';
-  const rowRange  = encodeURIComponent(`'${config.sheet}'!A${nextRow}:${endCol}${nextRow}`);
-  // RAW preserves the date string as text so Sheets doesn't convert it to a serial number.
-  await sheetsRequest(sheetId, `/values/${rowRange}?valueInputOption=RAW`, {
-    method: 'PUT',
-    body: JSON.stringify({ values: [row] }),
+  const written = await withLock(sheetId, tab, async () => {
+    const tabRef    = escapeSheetRef(tab);
+    const dataRange = encodeURIComponent(`'${tabRef}'!A:H`);
+    let rows;
+    try {
+      rows = (await sheetsRequest(sheetId, `/values/${dataRange}?valueRenderOption=FORMULA`)).values || [];
+    } catch (e) {
+      // How Google says the tab does not exist.
+      if (/Unable to parse range/i.test(e.message)) throw new Error(`Unknown category: ${category}`);
+      throw e;
+    }
+    // A custom tab the web app made long ago has no Date column, so this row
+    // would land one column off and miss the tab's total.
+    if (!SHEET_MAP[category] && String(rows[0]?.[2] || '').trim() !== 'Date') {
+      throw new Error(`Unknown category: ${category} (its tab uses an older layout)`);
+    }
+    if (rows.some(r => r?.includes(uuid))) return false;
+    // Find the last row that has actual data (vendor or amount) rather than using
+    // values.length, which counts formula-only rows returned by the FORMULA render
+    // mode even when they appear visually empty (e.g. =SUM(...) in a totals row).
+    let lastDataIdx = 0;
+    for (let i = rows.length - 1; i >= 1; i--) {
+      const r = rows[i];
+      if (r && (r[3] || r[4])) { lastDataIdx = i; break; }
+    }
+    const nextRow  = lastDataIdx + 2;
+    const endCol   = isTravelCat ? 'H' : 'G';
+    const rowRange = encodeURIComponent(`'${tabRef}'!A${nextRow}:${endCol}${nextRow}`);
+    // RAW preserves the date string as text so Sheets doesn't convert it to a serial number.
+    await sheetsRequest(sheetId, `/values/${rowRange}?valueInputOption=RAW`, {
+      method: 'PUT',
+      body: JSON.stringify({ values: [row] }),
+    });
+    return true;
   });
+  if (!written) return { uuid, row, sheetId };
 
   await appendHistory(sheetId, {
     action: `${channelLabel} Receipt`,
@@ -291,7 +315,7 @@ export async function getRecentExpenses(sheetId, limit = 10) {
 // so match F–H. UUIDs are 'tx_…' strings — no collision with card names (F)
 // or booking methods (G on Travel/Holiday).
 async function findRowByUUID(sheetId, sheetTab, uuid) {
-  const range = encodeURIComponent(`'${sheetTab}'!F:H`);
+  const range = encodeURIComponent(`'${escapeSheetRef(sheetTab)}'!F:H`);
   const data = await sheetsRequest(sheetId, `/values/${range}?valueRenderOption=FORMATTED_VALUE`);
   const rows = data.values || [];
   for (let i = 0; i < rows.length; i++) {
@@ -310,15 +334,15 @@ async function findRowByUUID(sheetId, sheetTab, uuid) {
  *          (sheet row = rowIndex + 1), or -1 when not found anywhere.
  */
 async function locateExpenseRow({ category, uuid, sheetId }) {
-  const config = SHEET_MAP[category];
-  if (!config) throw new Error(`Unknown category: ${category}`);
+  const ownTab = tabFor(category);
+  if (!ownTab) throw new Error(`Unknown category: ${category}`);
 
-  let sheetTab = config.sheet;
+  let sheetTab = ownTab;
   let rowIndex = await findRowByUUID(sheetId, sheetTab, uuid);
 
   if (rowIndex === -1) {
     const otherTabs = [...new Set(Object.values(SHEET_MAP).map(c => c.sheet))]
-      .filter(t => t !== config.sheet);
+      .filter(t => t !== ownTab);
     for (const tab of otherTabs) {
       rowIndex = await findRowByUUID(sheetId, tab, uuid);
       if (rowIndex !== -1) { sheetTab = tab; break; }
@@ -344,7 +368,7 @@ export async function updateExpenseAmountByUUID({ category, uuid, sheetId, amoun
   const { sheetTab, rowIndex } = await locateExpenseRow({ category, uuid, sheetId });
   if (rowIndex === -1) throw new Error(`Row with UUID ${uuid} not found`);
 
-  const range = encodeURIComponent(`'${sheetTab}'!E${rowIndex + 1}`);
+  const range = encodeURIComponent(`'${escapeSheetRef(sheetTab)}'!E${rowIndex + 1}`);
   // RAW, matching appendExpense — the amount is a number, no formula coercion.
   await sheetsRequest(sheetId, `/values/${range}?valueInputOption=RAW`, {
     method: 'PUT',
@@ -366,7 +390,7 @@ export async function deleteExpenseByUUID({ category, uuid, sheetId }) {
   // removed rather than just an id.
   let removed = [];
   try {
-    const range = encodeURIComponent(`'${sheetTab}'!A${rowIndex + 1}:H${rowIndex + 1}`);
+    const range = encodeURIComponent(`'${escapeSheetRef(sheetTab)}'!A${rowIndex + 1}:H${rowIndex + 1}`);
     removed = (await sheetsRequest(sheetId, `/values/${range}?valueRenderOption=UNFORMATTED_VALUE`)).values?.[0] || [];
   } catch (e) {
     console.warn('deleteExpenseByUUID: could not read row before delete', e.message);

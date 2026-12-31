@@ -73,7 +73,7 @@ and in the daily Telegram digest.
 | [`BOT-009`](#bot-009) | fatal | Batch undo removed only some rows |
 | [`BOT-010`](#bot-010) | degraded | Learned category rule could not be saved |
 | [`BOT-011`](#bot-011) | degraded | Recent-expense lookup failed |
-| [`BOT-008`](#bot-008) | fatal | Category move left a duplicate |
+| [`BOT-008`](#bot-008) | fatal | Move or edit left a duplicate |
 | [`BOT-012`](#bot-012) | fatal | Split item correction failed |
 | [`WAL-001`](#wal-001) | fatal | Wallet request rejected as invalid |
 | [`WAL-002`](#wal-002) | fatal | Wallet transaction write failed |
@@ -227,7 +227,7 @@ and in the daily Telegram digest.
 
 **Why it happens.** The Months tab has no row for the month a transaction belongs to. Common on the 1st, and for back-dated transactions.
 
-**What to do.** Create the month in the dashboard, or via the bot. The wallet webhook returns 422 month_not_found for this.
+**What to do.** Create the month in the dashboard, or via the bot. Wallet charges for it are held and saved once the month exists (a date more than a month ahead is refused instead).
 
 ### SHT-003
 
@@ -525,9 +525,9 @@ and in the daily Telegram digest.
 
 ### BOT-008
 
-**Category move left a duplicate** · `fatal`
+**Move or edit left a duplicate** · `fatal`
 
-**Why it happens.** A weekly-audit recategorization added the row to its new category but could not remove the old one. The expense is now counted twice.
+**Why it happens.** A weekly-audit recategorization or a bot edit saved the new row but could not remove the old one. The expense is now counted twice.
 
 **What to do.** Delete the old entry in the dashboard. The move deliberately appends before deleting, so a half-failure duplicates rather than destroys.
 
@@ -609,7 +609,7 @@ and in the daily Telegram digest.
 
 **Wallet charge held for retry** · `degraded`
 
-**Why it happens.** Google Sheets refused to save the charge, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.
+**Why it happens.** Google Sheets refused to save the charge, or its month or category tab does not exist yet, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.
 
 **What to do.** Nothing to re-enter. If it keeps happening, the usual cause of a 403 is full Google storage on the sheet owner's account: one.google.com/storage.
 

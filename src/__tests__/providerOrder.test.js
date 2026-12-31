@@ -6,6 +6,8 @@
 // URLs fetch is called with.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+vi.mock('../../functions/lib/firestore.mjs', () => ({ getDb: () => ({}) }));
+
 vi.stubEnv('GROQ_API_KEY', 'gsk-test');
 vi.stubEnv('GEMINI_API_KEY', 'gem-test');
 vi.stubEnv('ANTHROPIC_API_KEY', 'sk-test');

@@ -466,7 +466,7 @@ describe('telegram webhook — photo messages', () => {
     expect(body.text).toContain('Reply YES to log');
     // Should have inline keyboard
     expect(body.reply_markup).toBeDefined();
-    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe('YES');
+    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toMatch(/^YES:/);
   });
 
   it('handles extraction failure gracefully', async () => {
@@ -1285,10 +1285,10 @@ describe('telegram webhook — duplicate warning before logging', () => {
     expect(body.text).toContain('Costco');
     expect(body.text).toContain('Misc');            // names the category it's already in
     expect(body.text).toContain('Reply YES to log'); // the normal prompt still follows
-    // Confirming becomes a deliberate act, but the callback_data is unchanged
-    // so the existing confirm handler still works.
+    // Confirming becomes a deliberate act, through the same handler as a
+    // normal YES.
     expect(body.reply_markup.inline_keyboard[0][0].text).toContain('Log anyway');
-    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe('YES');
+    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toMatch(/^YES:/);
   });
 
   it('leaves the normal prompt alone when nothing matches', async () => {
@@ -1298,7 +1298,7 @@ describe('telegram webhook — duplicate warning before logging', () => {
     const body = lastSend();
     expect(body.text).not.toContain('Possible duplicate');
     expect(body.reply_markup.inline_keyboard[0][0].text).toContain('YES');
-    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe('YES');
+    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toMatch(/^YES:/);
   });
 
   it('does not warn about a same-vendor charge outside the date window', async () => {
@@ -1319,7 +1319,7 @@ describe('telegram webhook — duplicate warning before logging', () => {
     const body = lastSend();
     expect(body.text).toContain('Costco');
     expect(body.text).not.toContain('Possible duplicate');
-    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe('YES');
+    expect(body.reply_markup.inline_keyboard[0][0].callback_data).toMatch(/^YES:/);
   });
 });
 
