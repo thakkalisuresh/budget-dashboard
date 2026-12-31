@@ -4,6 +4,7 @@ import { updateVendorName, updateVendorAmounts, updateTransactionDate, unmarkNon
 import { CategoryPickerSheet } from './CategoryPickerSheet.jsx';
 import { findHighlightTarget, uuidSelector } from './txHighlight.js';
 import { txNoteKey } from './transactionNotes.js';
+import { findTxNoteKey } from './findTxNoteKey.js';
 import { relearnMovedSplit } from './sheetItemMemory.js';
 import { isRecurring } from './recurringExpenses.js';
 import { computeInstallments, installmentLabel, makeSplitPlan, markPlaced } from './splitPlans.js';
@@ -164,7 +165,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
 
   // Shared with the ledger and the split flow so the three can't drift — a note
   // written under a key nothing reads back is invisible, not broken.
-  const noteKeyFor = (vendor, amt) => txNoteKey(sheetId, expense, vendor, amt);
+  const noteKeyFor = (vendor, amt) => findTxNoteKey(transactionNotes, sheetId, expense, vendor, amt);
 
   const openNoteDialog = (vendor, amt) => {
     const key  = noteKeyFor(vendor, amt);
