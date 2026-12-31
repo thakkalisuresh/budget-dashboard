@@ -12,7 +12,7 @@ for (const [k, v] of Object.entries({
   TELEGRAM_BOT_TOKEN: 't', GEMINI_API_KEY: 'g', ANTHROPIC_API_KEY: 'a', VITE_TEMPLATE_SHEET_ID: 'tpl', ALLOWED_EMAILS: 'me@x.com',
 })) vi.stubEnv(k, v);
 
-const h = vi.hoisted(() => ({ db: null, split: true, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 }));
+const h = vi.hoisted(() => ({ db: null, split: true, extraction: null, rows: new Set(), n: 0, uuids: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 }));
 
 const store = {
   data: new Map(),
@@ -39,7 +39,7 @@ vi.mock('../../functions/lib/_sheets.mjs', () => ({
   getCurrentMonthSheetId: async () => 'sheet', getUserSettings: async () => ({ splitReceiptVendors: h.split ? [{ name: 'Costco', patterns: ['costco'] }] : [], llmCategorize: false }),
   appendExpense: async () => { const uuid = `tx_${++h.n}`; h.rows.add(uuid); return { uuid }; },
   deleteExpenseByUUID: async ({ uuid }) => { h.rows.delete(uuid); }, updateExpenseAmountByUUID: async () => ({}),
-  expenseRowExists: async ({ uuid }) => h.rows.has(uuid),
+  expenseRowExists: async ({ uuid }) => h.rows.has(uuid), generateUUID: () => `new_${++h.uuids}`,
   getRecentExpenses: async () => [], getItemMemory: async () => new Map(), appendItemMemory: async () => true,
   mergeTransactionNotes: async () => true, memoryUserId: () => 'me@x.com', getTotals: async () => ({}),
   writeSalaryAmount: async () => ({}), writeBudgetAmount: async () => ({}), addCategory: async () => ({}),
@@ -80,7 +80,7 @@ const page = (milk = { price: '9.99', off: '5' }, valid = '12/21/26 - 1/18/27') 
 const check = (html = page(), opts = {}) => runCostcoCheck({ fetchSale: async (today) => parseSavingsPage(html, today), ...opts });
 
 beforeEach(async () => {
-  Object.assign(h, { db: createFakeDb(), split: true, extraction: null, rows: new Set(), n: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 });
+  Object.assign(h, { db: createFakeDb(), split: true, extraction: null, rows: new Set(), n: 0, uuids: 0, sent: [], ok: true, errors: [], failRead: null, slowMs: 0 });
   store.data.clear();
   replies = [];
   at('2026-12-10');

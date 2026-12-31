@@ -278,3 +278,39 @@ describe('$0 hold nudge', () => {
     expect(store.data.get('amount_pending:111:old').giveUpNotedAt).toBe(NOW.toISOString());
   });
 });
+
+describe('split reminders', () => {
+  const started = (over = {}) => store.data.set('split_confirm:111:s1', {
+    id: 's1', vendor: 'Costco', totalAmount: 200, amount: 200, items: [{}, {}, {}], currentIndex: 1,
+    createdAt: ago(20 * HOUR), receivedAt: ago(20 * HOUR), ...over,
+  });
+
+  it('reminds about a split started and left, with Continue and Don\'t log', async () => {
+    started();
+    await runParkedNudge(opts);
+    const [chat, text, kb] = sendMock.mock.calls[0];
+    expect(chat).toBe('111');
+    expect(text).toContain('Costco · $200.00');
+    expect(text).toContain('2 items still need a category');
+    expect(kb.flat().map(b => b.callback_data)).toEqual(['SPLITGO:s1', 'SPLITDROP:s1']);
+  });
+
+  it('stays quiet while it is being worked on', async () => {
+    started({ touchedAt: ago(10 * 60e3) });
+    await runParkedNudge(opts);
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it('says what is left of a partly saved one', async () => {
+    started({ logged: { Grocery: 'u1' }, amount: 40, currentIndex: 3 });
+    await runParkedNudge(opts);
+    expect(sendMock.mock.calls[0][1]).toMatch(/\$40\.00.*\n.*Part of it is saved/);
+  });
+
+  it('never gives up, started or not', async () => {
+    started({ createdAt: ago(90 * DAY), receivedAt: ago(90 * DAY) });
+    split('p1', { createdAt: ago(90 * DAY) });
+    const r = await runParkedNudge(opts);
+    expect(r).toMatchObject({ splitNudged: 2, gaveUp: 0 });
+  });
+});

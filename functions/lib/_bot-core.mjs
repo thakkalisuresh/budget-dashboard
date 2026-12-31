@@ -14,7 +14,7 @@ import {
   getCurrentMonthSheetId, appendExpense, deleteExpenseByUUID, updateExpenseAmountByUUID,
   getTotals, getRecentExpenses, writeSalaryAmount, writeBudgetAmount,
   addCategory, checkMonthExists, getLatestMonthData, getUserSettings,
-  createMonth, addSmartRule,
+  createMonth, addSmartRule, generateUUID, expenseRowExists,
   getItemMemory, appendItemMemory, mergeTransactionNotes, memoryUserId,
 } from './_sheets.mjs';
 import { convertToUSD } from './_currency.mjs';
@@ -30,7 +30,7 @@ import {
   kbYesCancel, kbYesSkip, kbConfirmDelete, kbSplitCategory, kbCategoryConfirm, kbLogAnywayCancel,
   kbConfirmReceipt, kbLogAnywayReceipt, kbBatchReceipt, kbEditMenu, kbCategoryPicker, kbCardPicker,
   kbLoggedActions, kbEditLoggedMenu, kbMultiChoice, kbLearnOffer,
-  kbSplitFix, kbSplitFixItems, kbSplitFixCategory,
+  kbSplitFix, kbSplitFixItems, kbSplitFixCategory, kbSplitSummary, kbSplitResume, kbSplitSame,
 } from './_telegram.mjs';
 import {
   looksLikeMultiExpense, parseMultiExpense, classifyMulti, distributeGap, MAX_ITEMS,
@@ -55,8 +55,8 @@ import { tgCategoryPrompt } from './_wallet-messages.mjs';
 
 const DAILY_LIMIT    = 50;
 const UNDO_WINDOW_MS = 10 * 60 * 1000;
-// A split left untouched this long is treated as abandoned, so a half-finished
-// receipt (e.g. a Costco split the user walked away from) can't wedge the bot.
+// A split left untouched this long stops answering a typed YES, so a half-finished
+// receipt can't wedge the bot. It is still held, and the daily reminder brings it back.
 const SPLIT_TTL_MS   = 60 * 60 * 1000;
 
 /** Staged post-write enrichment for a typed add (see addExpenseFromText). */
@@ -104,6 +104,76 @@ async function getRateCount(store, userId) {
   } catch { return 0; }
 }
 
+/* ── One tap, one save ── */
+
+// Longer than the webhook's 120 s timeout, so a claim is only taken over once its run is dead.
+const TAP_CLAIM_MS = 150 * 1000;
+
+/**
+ * Run `fn` unless the same action is already running: two quick taps must not
+ * save twice. `fn` must read its record again, since an earlier tap may have
+ * finished with it.
+ */
+async function once(ctx, key, fn) {
+  const claimKey = `tap:${key.replaceAll('/', '_')}`;
+  let claim;
+  try {
+    claim = await ctx.store.claimWindow(claimKey, { windowMs: TAP_CLAIM_MS, takeoverMs: TAP_CLAIM_MS });
+  } catch (e) {
+    console.warn('bot-core: tap claim unavailable', e?.message);
+    claim = { claimed: true, token: null };
+  }
+  if (!claim.claimed) return ctx.send('Already working on that one.');
+  try {
+    return await fn();
+  } finally {
+    if (claim.token) await ctx.store.releaseClaim(claimKey, claim.token).catch(() => {});
+  }
+}
+
+/**
+ * The uuid a waiting charge will be saved under, fixed before the first attempt:
+ * appendExpense skips one already in the sheet, so a retry can't double it.
+ */
+async function reserveUuid(store, key, blob, amount) {
+  if (!blob.uuid) {
+    blob.uuid = generateUUID(amount);
+    await store.setJSON(key, blob);
+  }
+  return blob.uuid;
+}
+
+/* ── Which prompt is on screen ──
+   A typed YES or edit means the prompt shown last. Buttons carry their own id. */
+
+const SHOWN_KEY = (userId) => `shown:${userId}`;
+const setShown = (store, userId, kind, id = null) => store.setJSON(SHOWN_KEY(userId), { kind, id }).catch(() => {});
+const getShown = (store, userId) => store.get(SHOWN_KEY(userId), { type: 'json' }).catch(() => null);
+
+/** Batch items share an id up to their `_000` suffix. */
+const batchOf = (idOrKey) => String(idOrKey).replace(/_\d{3}$/, '');
+
+/**
+ * The pending receipt a typed reply is about: the one shown last, else the
+ * newest. `shown` is false when the user can't be assumed to have seen it.
+ */
+async function currentConfirm(store, userId) {
+  const last = await getShown(store, userId);
+  if (last?.kind === 'confirm') {
+    const key = `confirm:${userId}:${last.id}`;
+    const pending = await store.get(key, { type: 'json' });
+    if (pending) return { key, pending, shown: true };
+  }
+  const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
+  const all = (await Promise.all((blobs || []).map(async ({ key }) => ({ key, pending: await store.get(key, { type: 'json' }) }))))
+    .filter(c => c.pending);
+  if (!all.length) return null;
+  const newest = all.reduce((a, b) => (String(b.pending.receivedAt || '') > String(a.pending.receivedAt || '') ? b : a));
+  // The first item left of a batch. store.list order isn't guaranteed; ids are zero-padded.
+  const [first] = all.filter(c => batchOf(c.key) === batchOf(newest.key)).sort((a, b) => a.key.localeCompare(b.key));
+  return { ...first, shown: !last && all.every(c => batchOf(c.key) === batchOf(first.key)) };
+}
+
 /* ── Batch queue ───────────────────────────────────────────────────────────────
    A multi-transaction screenshot queues one `confirm:` blob per item. Both YES
    and SKIP consume the current item and move to the next, so the advance lives
@@ -122,7 +192,7 @@ const batchSkipKey = (userId) => `batch_skipped:${userId}`;
  * and falling back to the single-receipt keyboard would strand the user with only
  * YES and a CANCEL that no longer means what it used to.
  */
-const kbForPending = (pending) => (pending?.batchTotal ? kbBatchReceipt() : kbConfirmReceipt());
+const kbForPending = (pending) => (pending?.batchTotal ? kbBatchReceipt(pending.id) : kbConfirmReceipt(pending.id));
 
 async function bumpBatchSkipped(store, userId) {
   let count = 0;
@@ -138,7 +208,7 @@ async function bumpBatchSkipped(store, userId) {
  */
 async function advanceBatch(ctx, pending, prefixLine) {
   const { store, userId } = ctx;
-  const { blobs: remaining } = await store.list({ prefix: `confirm:${userId}:` });
+  const { blobs: remaining } = await store.list({ prefix: `confirm:${userId}:${batchOf(pending.id)}_` });
 
   if (remaining?.length > 0) {
     // store.list ordering isn't guaranteed, and item ids are zero-padded on
@@ -146,13 +216,14 @@ async function advanceBatch(ctx, pending, prefixLine) {
     const nextKey = remaining.sort((a, b) => a.key.localeCompare(b.key))[0].key;
     const next    = await store.get(nextKey, { type: 'json' });
     if (next) {
+      await setShown(store, userId, 'confirm', next.id);
       const lead = `${prefixLine}\n\n`;
       if (next.extraction?.is_transfer) {
         return ctx.send(lead + buildTransferPrompt(next.extraction, next.conversionInfo));
       }
       return ctx.send(
         lead + buildConfirmPrompt(next.extraction, next.conversionInfo, { index: next.batchIndex, total: next.batchTotal }),
-        kbBatchReceipt()
+        kbBatchReceipt(next.id)
       );
     }
   }
@@ -185,14 +256,14 @@ async function advanceBatch(ctx, pending, prefixLine) {
  * wipes the whole queue: exactly the bug this function exists to prevent. It
  * looked fine under test only because the mock ctx.send returned a truthy value.
  */
-async function skipCurrentBatchItem(ctx) {
+async function skipCurrentBatchItem(ctx, id = null) {
   const { store, userId } = ctx;
 
-  const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
-  if (!blobs || blobs.length === 0) return false;
-
-  const key     = blobs.sort((a, b) => a.key.localeCompare(b.key))[0].key;
-  const pending = await store.get(key, { type: 'json' });
+  const byId = id && `confirm:${userId}:${id}`;
+  const current = byId
+    ? { key: byId, pending: await store.get(byId, { type: 'json' }) }
+    : await currentConfirm(store, userId);
+  const { key, pending } = current || {};
   if (!pending?.batchTotal) return false;   // not a batch — leave it to the caller
 
   await store.delete(key);
@@ -218,7 +289,7 @@ const stillWaiting = (n) => (n
   : '');
 
 /** Abandon whatever the user is in the middle of. Returns whether there was anything. */
-async function clearInProgress(ctx) {
+async function clearInProgress(ctx, { onlyShown = false } = {}) {
   const { store, userId } = ctx;
   let cancelledAny = false;
   for (const key of [
@@ -233,12 +304,29 @@ async function clearInProgress(ctx) {
       if (val) { await store.delete(key); cancelledAny = true; }
     } catch { /* no pending */ }
   }
-  for (const prefix of [`confirm:${userId}:`, `transfer_pending:${userId}:`, `split_confirm:${userId}:`]) {
+  // CANCEL drops the receipt or split on screen, not others still waiting for an answer.
+  const split = await getActiveSplit(store, userId);
+  const last = onlyShown ? await getShown(store, userId) : null;
+  const shownReceipt = last?.kind === 'confirm' && await store.get(`confirm:${userId}:${last.id}`, { type: 'json' });
+  const shownSplit = last?.kind === 'split' && split;
+  if (shownReceipt) {
+    await store.delete(`confirm:${userId}:${last.id}`);
+    cancelledAny = true;
+  } else if (!shownSplit) for (const prefix of [`confirm:${userId}:`, `transfer_pending:${userId}:`]) {
     const { blobs } = await store.list({ prefix });
     for (const b of (blobs || [])) {
       await store.delete(b.key);
       cancelledAny = true;
     }
+  }
+  // Only the split in progress. One left unfinished earlier is a waiting charge.
+  if (split && !shownReceipt) {
+    // Stopping the split doesn't cancel the wallet charge behind it: that goes
+    // back to waiting for a receipt, SKIP or "Don't log this".
+    const { charge, logged } = split.state;
+    if (charge && !Object.keys(logged || {}).length) await store.setJSON(`split_pending:${userId}:${charge.id}`, charge);
+    await store.delete(split.key);
+    cancelledAny = true;
   }
   // Bookkeeping, not a pending action — cleared silently so an abandoned
   // batch's counter can't turn "Nothing to cancel" into "Cancelled."
@@ -250,8 +338,7 @@ async function clearInProgress(ctx) {
 /** CANCEL ALL: abandon a batch outright, else list the waiting charges and ask. */
 async function handleCancelAll(ctx) {
   const { store, userId } = ctx;
-  const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
-  const first = blobs?.length ? await store.get(blobs[0].key, { type: 'json' }) : null;
+  const first = (await currentConfirm(store, userId))?.pending;
   const waiting = await listWaiting(store, userId);
 
   if (first?.batchTotal || !waiting.length) {
@@ -303,7 +390,7 @@ async function dropWaiting(ctx, key) {
   const blob = await store.get(key, { type: 'json' }).catch(() => null);
   if (!blob) return ctx.send('That charge is no longer waiting.');
   await store.delete(key);
-  return ctx.send(`OK, ${blob.vendor} · $${Number(blob.amount).toFixed(2)} won't be logged.`);
+  return ctx.send(`OK, ${blob.vendor} · $${Number(blob.amount ?? blob.totalAmount).toFixed(2)} won't be logged.`);
 }
 
 /* ── Typing the store name of a charge whose notification had none ── */
@@ -366,6 +453,32 @@ async function findAlreadyLogged(pending) {
   }
 }
 
+/** Is the new-month wizard or a DELETE in progress? Both ask for a bare number. */
+async function awaitingTypedNumber(store, userId) {
+  const states = await Promise.all([`new_month_wizard:${userId}`, `delete_pending:${userId}`]
+    .map(key => store.get(key, { type: 'json' }).catch(() => null)));
+  return states.some(state => state && new Date(state.expires) > new Date());
+}
+
+/** YES / CANCEL / SKIP under one particular receipt. */
+async function handleReceiptButton(ctx, action, id) {
+  const { store, userId } = ctx;
+  const key = `confirm:${userId}:${id}`;
+  if (action === 'YES') return await once(ctx, key, () => logReceipt(ctx, key));
+  if (action === 'SKIP') {
+    return await once(ctx, key, async () => {
+      if (!await skipCurrentBatchItem(ctx, id)) return ctx.send(RECEIPT_GONE);
+    });
+  }
+  return await once(ctx, key, async () => {
+    if (!await store.get(key, { type: 'json' })) return ctx.send(RECEIPT_GONE);
+    await store.delete(key);
+    return ctx.send(`Cancelled.${stillWaiting(await countWaiting(store, userId))}`);
+  });
+}
+
+const RECEIPT_GONE = 'That one was already logged or cancelled.';
+
 /* ══════════════════════════════════════════════════════════════════════════════
    PUBLIC: handleTextReply
    ══════════════════════════════════════════════════════════════════════════════ */
@@ -380,6 +493,11 @@ export async function handleTextReply(ctx, text) {
   if (text.startsWith('CATDUP:')) return await handleCategoryPick(ctx, text);
   if (text.startsWith('CATSKIP:')) return await dropWaiting(ctx, `category_pending:${userId}:${text.slice('CATSKIP:'.length)}`);
   if (text.startsWith('SPLITSKIP:')) return await dropWaiting(ctx, `split_pending:${userId}:${text.slice('SPLITSKIP:'.length)}`);
+  if (text.startsWith('SPLITDROP:')) return await dropWaiting(ctx, `split_confirm:${userId}:${text.slice('SPLITDROP:'.length)}`);
+  const splitButton = /^SPLIT(GO|YES|SAME|SEP):(.+)$/.exec(text);
+  if (splitButton) return await handleSplitButton(ctx, splitButton[1], splitButton[2]);
+  const receiptButton = /^(YES|CANCEL|SKIP):([\w-]+)$/.exec(text);
+  if (receiptButton) return await handleReceiptButton(ctx, receiptButton[1], receiptButton[2]);
   if (text.startsWith('CANCELALL:')) return await handleCancelAllAnswer(ctx, text.slice('CANCELALL:'.length));
   if (text === 'SPLITFIXDONE') return ctx.send('👍 Done.');
 
@@ -446,7 +564,7 @@ export async function handleTextReply(ctx, text) {
     // Only a bare amount counts, and only while a hold is waiting, so normal
     // messages with a number in them still reach the parsers below.
     const holdAmount = parseReplyAmount(text);
-    if (holdAmount != null) {
+    if (holdAmount != null && !await awaitingTypedNumber(store, userId)) {
       const holds = await listAmountPending(store, userId).catch(() => []);
       if (holds.length) return await handleAmountReply(ctx, holds, holdAmount);
     }
@@ -461,13 +579,14 @@ export async function handleTextReply(ctx, text) {
   // four. On a batch it now means "skip this one"; wiping the queue has to be
   // asked for by name.
   if (normalized === 'CANCEL') {
-    if (await skipCurrentBatchItem(ctx)) return;
+    const onSplit = (await getShown(store, userId))?.kind === 'split' && await getActiveSplit(store, userId);
+    if (!onSplit && await skipCurrentBatchItem(ctx)) return;
   }
 
   // Neither one drops a waiting wallet charge by itself: those are in no sheet,
   // so CANCEL leaves them alone and CANCEL ALL lists them and asks first.
   if (normalized === 'CANCEL') {
-    const cancelled = await clearInProgress(ctx);
+    const cancelled = await clearInProgress(ctx, { onlyShown: true });
     return ctx.send((cancelled ? 'Cancelled.' : 'Nothing to cancel.') + stillWaiting(await countWaiting(store, userId)));
   }
   if (normalized === 'CANCEL ALL') {
@@ -495,7 +614,7 @@ export async function handleTextReply(ctx, text) {
     return await handleSplitFixItem(ctx, text);
   }
   if (text.startsWith('SPLITFIXCAT:')) {
-    return await handleSplitFixCategory(ctx, text);
+    return await once(ctx, `edit:${userId}`, () => handleSplitFixCategory(ctx, text));
   }
   if (text.startsWith('SPLITFIX:')) {
     return await handleSplitFixStart(ctx, text);
@@ -522,7 +641,7 @@ export async function handleTextReply(ctx, text) {
 
   // ── AUDITFIX callback (user accepted a weekly-audit recategorization) ──
   if (text.startsWith('AUDITFIX:')) {
-    return await handleAuditFix(ctx, text);
+    return await once(ctx, text, () => handleAuditFix(ctx, text));
   }
 
   // ── COSTCO on its own: what's being watched ──
@@ -539,7 +658,9 @@ export async function handleTextReply(ctx, text) {
 
   if (wizardState) {
     if (new Date(wizardState.expires) > new Date()) {
-      return await handleNewMonthWizard(ctx, text, wizardState);
+      const run = () => handleNewMonthWizard(ctx, text, wizardState);
+      // YES creates the month or its recurring expenses, so only once at a time.
+      return await (normalized === 'YES' ? once(ctx, `new_month_wizard:${userId}`, run) : run());
     }
     await store.delete(`new_month_wizard:${userId}`);
   }
@@ -555,7 +676,7 @@ export async function handleTextReply(ctx, text) {
   if (normalized === 'SKIP') {
     const { blobs } = await store.list({ prefix: `split_pending:${userId}:` });
     if (blobs && blobs.length > 0) {
-      return await handleSplitSkip(ctx, blobs[0].key);
+      return await once(ctx, blobs[0].key, () => handleSplitSkip(ctx, blobs[0].key));
     }
     // No split awaiting — try the batch queue before falling through.
     if (await skipCurrentBatchItem(ctx)) return;
@@ -564,21 +685,21 @@ export async function handleTextReply(ctx, text) {
 
   // ── YES ──
   if (normalized === 'YES') {
-    // A completed split takes priority over any pending receipt confirm.
-    const active = await getActiveSplit(store, userId);
-    if (active) {
-      const splitState = active.state;
-      if (splitState.pendingItems && splitState.pendingItems.length > 0) {
-        return ctx.send('Pick a category for each remaining item first.');
-      }
-      return await finalizeSplit(ctx, active.key, splitState);
-    }
-
-    // R5: the salary/budget pending keys are independent — probe both at once.
-    const [salaryPending, budgetPending] = await Promise.all([
+    // Several prompts can be open at once: YES answers the one shown last.
+    const [last, active, salaryPending, budgetPending] = await Promise.all([
+      getShown(store, userId),
+      getActiveSplit(store, userId),
       store.get(`salary_pending:${userId}`, { type: 'json' }).catch(() => null),
       store.get(`budget_pending:${userId}`, { type: 'json' }).catch(() => null),
     ]);
+    if (last?.kind === 'confirm') {
+      const key = `confirm:${userId}:${last.id}`;
+      if (await store.get(key, { type: 'json' })) return await once(ctx, key, () => logReceipt(ctx, key));
+    }
+    if (active && !(last?.kind === 'settings' && (salaryPending || budgetPending))) {
+      return await once(ctx, active.key, () => finalizeSplit(ctx, active.key));
+    }
+
     if (salaryPending) {
       try {
         await writeSalaryAmount(salaryPending.sheetId, salaryPending.amount);
@@ -610,124 +731,19 @@ export async function handleTextReply(ctx, text) {
     }
 
     // Fall through to receipt confirmation
-    const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
-
-    if (!blobs || blobs.length === 0) {
-      const { blobs: transferBlobs } = await store.list({ prefix: `transfer_pending:${userId}:` });
-      if (transferBlobs && transferBlobs.length > 0) {
-        return ctx.send("Pick a category first (e.g. 'Misc' or 'Investment').");
-      }
-      return ctx.send("No pending action to confirm.");
+    const current = await currentConfirm(store, userId);
+    if (current) {
+      if (!current.shown) return await renderPendingConfirm(ctx, current.pending, 'This one is still waiting:\n\n');
+      return await once(ctx, current.key, () => logReceipt(ctx, current.key));
     }
-
-    // store.list ordering is not guaranteed and batch ids are zero-padded on
-    // purpose, so sort: YES must confirm the item that was just SHOWN, which is
-    // the one advanceBatch picked by the same rule. Without this, confirming a
-    // batch logs an arbitrary member of it.
-    const key     = blobs.sort((a, b) => a.key.localeCompare(b.key))[0].key;
-    const pending = await store.get(key, { type: 'json' });
-
-    if (!pending) {
-      await store.delete(key);
-      return ctx.send("No pending receipt to confirm. Send a receipt photo to get started.");
+    const { blobs: transferBlobs } = await store.list({ prefix: `transfer_pending:${userId}:` });
+    if (transferBlobs && transferBlobs.length > 0) {
+      return ctx.send("Pick a category first (e.g. 'Misc' or 'Investment').");
     }
-
-    const { extraction, driveFileId, year, month } = pending;
-
-    // Transfer item stored in the batch confirm queue — re-route to transfer flow.
-    if (extraction.is_transfer && pending.batchTotal) {
-      await store.delete(key);
-      await store.setJSON(`transfer_pending:${userId}:${pending.id}`, {
-        ...pending,
-        status: undefined,
-        batchIndex: undefined,
-        batchTotal: undefined,
-      });
-      return ctx.send(buildTransferPrompt(extraction, pending.conversionInfo));
-    }
-
-    const category      = extraction.reward_category || 'Misc';
-    const vendor        = extraction.store_name || 'Unknown';
-    const amount        = extraction.total_amount;
-    const txDate        = extraction.purchase_date;
-    const paymentMethod = extraction.payment_method || '';
-    const bookingMethod = extraction.booking_method || '';
-    const monthName     = `${month} ${year}`;
-
-    let sheetId;
-    try {
-      sheetId = await getCurrentMonthSheetId(monthName);
-    } catch (e) {
-      await reportError('SHT-002', e, { flow: 'receipt-confirm' });
-      return ctx.send(`Could not find sheet for ${monthName}. Please log this receipt via the dashboard. [SHT-002]`);
-    }
-
-    let result;
-    try {
-      result = await appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod, channel: ctx.channel, bookingMethod });
-    } catch (e) {
-      await reportError('SHT-009', e, { flow: 'receipt-confirm' });
-      return ctx.send('Failed to log receipt to spreadsheet. Please try via the dashboard. [SHT-009]');
-    }
-
-    if (driveFileId) {
-      try {
-        const { folderId } = await buildFolderPath(year, month, category);
-        await moveFile(driveFileId, folderId);
-      } catch (e) {
-        console.warn('bot-core: Drive move failed (non-fatal)', e.message);
-      }
-    }
-
-    await store.setJSON(`lastlog:${userId}`, {
-      uuid: result.uuid, category, vendor, amount, txDate, paymentMethod, bookingMethod,
-      sheetId, monthName, year, month,
-      driveFileId: driveFileId || null,
-      driveShareLink: pending.driveShareLink || null,
-      loggedAt: new Date().toISOString(),
-    });
-
-    await store.delete(key);
-    console.log(`bot-core: receipt ${pending.id} confirmed — ${vendor} $${amount} → ${category}`);
-    // Last, once a second YES has nothing left to log.
-    const watchLine = await watchWholeReceipt(ctx, { data: extraction, driveFileId, category, uuid: result.uuid, sheetId });
-
-    // Batch: if more transactions are queued, show the next one instead of the full summary.
-    if (pending.batchTotal) {
-      return await advanceBatch(ctx, pending,
-        `✅ ${pending.batchIndex}/${pending.batchTotal} logged: ${vendor} $${amount} → ${category}${watchLine ? `\n${watchLine}` : ''}`);
-    }
-
-    const hints = ['UNDO to reverse'];
-    if (!driveFileId) hints.push('ATTACH to add receipt photo');
-
-    let _rateSettings = {};
-    try { _rateSettings = await getUserSettings(); } catch { /* use defaults */ }
-    const rewardsLine = paymentMethod ? buildRewardsLine(paymentMethod, category, amount, vendor, getEffectiveRates(_rateSettings)) : '';
-
-    // The confirm handler is shared with the receipt-photo flow, so a typed
-    // "add walgreens 1.11" was being confirmed with "Receipt logged!" when no
-    // receipt existed. ATTACH stays offered either way — a photo can still be
-    // added to a typed expense afterwards.
-    const summary = [
-      pending.source === 'text' ? 'Logged!' : 'Receipt logged!',
-      '',
-      `Store/Vendor: ${vendor}`,
-      `Date: ${txDate || 'Today'}`,
-      `Category: ${category}`,
-      `Total: $${amount}${extraction.tip ? ` (incl. $${extraction.tip.toFixed(2)} tip)` : ''}`,
-      ...(paymentMethod ? [`Card: ${paymentMethod}`] : []),
-      ...(rewardsLine ? [rewardsLine] : []),
-      ...(pending.conversionInfo ? [`(Converted from ${pending.conversionInfo.originalCurrency} ${pending.conversionInfo.original} · rate ${pending.conversionInfo.rate.toFixed(4)})`] : []),
-      ...(pending.driveShareLink ? [`View Receipt: ${pending.driveShareLink}`] : []),
-      `View Sheet: ${sheetUrl(sheetId)}`,
-      ...(watchLine ? ['', watchLine] : []),
-      '',
-      hints.join(' · '),
-    ].join('\n');
-
-    // R10: expose Edit / Undo as buttons alongside the text hints.
-    return ctx.send(summary, kbLoggedActions());
+    // Nothing on screen, but a split left unfinished earlier: pick it up again.
+    const [held] = await heldSplits(store, userId);
+    if (held) return await askNextSplitItem(ctx, held.key, held.state);
+    return ctx.send("No pending action to confirm.");
   }
 
   // ── UNDO ──
@@ -859,9 +875,10 @@ export async function handleTextReply(ctx, text) {
           ...pending,
           status: 'awaiting_confirmation',
         });
+        await setShown(store, userId, 'confirm', pending.id);
         const e = pending.extraction;
         const lines = [
-          `Got it: $${e.total_amount} to ${e.store_name || 'Unknown'}`,
+          `Got it: ${isForeign(e) ? `${e.total_amount} ${e.currency}` : `$${e.total_amount}`} to ${e.store_name || 'Unknown'}`,
           `Category: ${matchedCategory}`,
         ];
         if (pending.conversionInfo) {
@@ -876,19 +893,18 @@ export async function handleTextReply(ctx, text) {
   // ── Field edit (typed): "category: X", "amount: X", "store: X", "date: X", "card: X" ──
   const editMatch = text.trim().match(/^(category|amount|store|date|card|booking|tip)\s*:\s*(.+)$/i);
   if (editMatch) {
-    const { blobs } = await store.list({ prefix: `confirm:${userId}:`, limit: 1 });
-    if (!blobs || blobs.length === 0) {
+    const current = await currentConfirm(store, userId);
+    if (!current) {
       return ctx.send("No pending receipt to edit. Send a receipt image first.");
     }
-    const key     = blobs[0].key;
-    const pending = await store.get(key, { type: 'json' });
-    if (!pending) return ctx.send("No pending receipt to edit.");
+    const { key, pending } = current;
 
     // Shared with the button-driven edit flow (R10).
     const res = await applyExtractionField(pending, editMatch[1].toLowerCase(), editMatch[2].trim());
     if (!res.ok) return ctx.send(res.error);
 
     await store.setJSON(key, pending);
+    await setShown(store, userId, 'confirm', pending.id);
     return ctx.send(buildUpdatedPrompt(pending), kbForPending(pending));
   }
 
@@ -957,13 +973,15 @@ export async function handleTextReply(ctx, text) {
         payment_method: cardName,
       },
       ...currentMonthYear(),
+      receivedAt: new Date().toISOString(),
       status: 'awaiting_confirmation',
     });
+    await setShown(store, userId, 'confirm', receiptId);
 
     const lines = [`Got it:`, `Store: ${vendor.trim()}`, `Category: ${matchedCat}`, `Total: $${amount}`];
     if (cardName) lines.push(`Card: ${cardName}`);
     lines.push('', 'Reply YES to log, or CANCEL');
-    return ctx.send(lines.join('\n'), kbConfirmReceipt());
+    return ctx.send(lines.join('\n'), kbConfirmReceipt(receiptId));
   }
 
   // ── Transaction text parsing (bank SMS / payment notification) ──
@@ -977,6 +995,7 @@ export async function handleTextReply(ctx, text) {
       const receiptId = crypto.randomUUID();
 
       if (data.is_transfer) {
+        await setShown(store, userId, 'transfer', receiptId);
         await store.setJSON(`transfer_pending:${userId}:${receiptId}`, {
           id: receiptId,
           phone: userId,
@@ -1002,9 +1021,11 @@ export async function handleTextReply(ctx, text) {
         conversionInfo,
         year,
         month,
+        receivedAt: now.toISOString(),
         status: 'awaiting_confirmation',
       });
-      return ctx.send(buildConfirmPrompt(data, conversionInfo), kbConfirmReceipt());
+      await setShown(store, userId, 'confirm', receiptId);
+      return ctx.send(buildConfirmPrompt(data, conversionInfo), kbConfirmReceipt(receiptId));
     }
     // Fall through to help if extraction didn't yield useful data
   }
@@ -1035,6 +1056,114 @@ export async function handleTextReply(ctx, text) {
   }
 
   // Empty text — no response
+}
+
+/** Save one confirmed receipt. Call it through once(). */
+async function logReceipt(ctx, key) {
+  const { store, userId } = ctx;
+  const pending = await store.get(key, { type: 'json' });
+  if (!pending) return ctx.send(RECEIPT_GONE);
+
+  if (isForeign(pending.extraction)) return await retryConversion(ctx, key, pending);
+
+  const { extraction, driveFileId, year, month } = pending;
+
+  // Transfer item stored in the batch confirm queue — re-route to transfer flow.
+  if (extraction.is_transfer && pending.batchTotal) {
+    await store.delete(key);
+    await setShown(store, userId, 'transfer', pending.id);
+    await store.setJSON(`transfer_pending:${userId}:${pending.id}`, {
+      ...pending,
+      status: undefined,
+      batchIndex: undefined,
+      batchTotal: undefined,
+    });
+    return ctx.send(buildTransferPrompt(extraction, pending.conversionInfo));
+  }
+
+  const category      = extraction.reward_category || 'Misc';
+  const vendor        = extraction.store_name || 'Unknown';
+  const amount        = extraction.total_amount;
+  const txDate        = extraction.purchase_date;
+  const paymentMethod = extraction.payment_method || '';
+  const bookingMethod = extraction.booking_method || '';
+  const monthName     = `${month} ${year}`;
+
+  let sheetId;
+  try {
+    sheetId = await getCurrentMonthSheetId(monthName);
+  } catch (e) {
+    await reportError('SHT-002', e, { flow: 'receipt-confirm' });
+    return ctx.send(`Could not find sheet for ${monthName}. Please log this receipt via the dashboard. [SHT-002]`);
+  }
+
+  let result;
+  try {
+    const uuid = await reserveUuid(store, key, pending, amount);
+    result = await appendExpense({ category, vendor, amount, txDate, sheetId, monthName, paymentMethod, channel: ctx.channel, bookingMethod, uuid });
+  } catch (e) {
+    await reportError('SHT-009', e, { flow: 'receipt-confirm' });
+    return ctx.send('Failed to log receipt to spreadsheet. Please try via the dashboard. [SHT-009]');
+  }
+
+  if (driveFileId) {
+    try {
+      const { folderId } = await buildFolderPath(year, month, category);
+      await moveFile(driveFileId, folderId);
+    } catch (e) {
+      console.warn('bot-core: Drive move failed (non-fatal)', e.message);
+    }
+  }
+
+  await store.setJSON(`lastlog:${userId}`, {
+    uuid: result.uuid, category, vendor, amount, txDate, paymentMethod, bookingMethod,
+    sheetId, monthName, year, month,
+    driveFileId: driveFileId || null,
+    driveShareLink: pending.driveShareLink || null,
+    loggedAt: new Date().toISOString(),
+  });
+
+  await store.delete(key);
+  console.log(`bot-core: receipt ${pending.id} confirmed — ${vendor} $${amount} → ${category}`);
+  // Last, once a second YES has nothing left to log.
+  const watchLine = await watchWholeReceipt(ctx, { data: extraction, driveFileId, category, uuid: result.uuid, sheetId });
+
+  // Batch: if more transactions are queued, show the next one instead of the full summary.
+  if (pending.batchTotal) {
+    return await advanceBatch(ctx, pending,
+      `✅ ${pending.batchIndex}/${pending.batchTotal} logged: ${vendor} $${amount} → ${category}${watchLine ? `\n${watchLine}` : ''}`);
+  }
+
+  const hints = ['UNDO to reverse'];
+  if (!driveFileId) hints.push('ATTACH to add receipt photo');
+
+  let _rateSettings = {};
+  try { _rateSettings = await getUserSettings(); } catch { /* use defaults */ }
+  const rewardsLine = paymentMethod ? buildRewardsLine(paymentMethod, category, amount, vendor, getEffectiveRates(_rateSettings)) : '';
+
+  // The confirm handler is shared with the receipt-photo flow, so a typed
+  // "add walgreens 1.11" was being confirmed with "Receipt logged!" when no
+  // receipt existed. ATTACH stays offered either way — a photo can still be
+  // added to a typed expense afterwards.
+  const summary = [
+    pending.source === 'text' ? 'Logged!' : 'Receipt logged!',
+    '',
+    `Store/Vendor: ${vendor}`,
+    `Date: ${txDate || 'Today'}`,
+    `Category: ${category}`,
+    `Total: $${amount}${extraction.tip ? ` (incl. $${extraction.tip.toFixed(2)} tip)` : ''}`,
+    ...(paymentMethod ? [`Card: ${paymentMethod}`] : []),
+    ...(rewardsLine ? [rewardsLine] : []),
+    ...(pending.conversionInfo ? [`(Converted from ${pending.conversionInfo.originalCurrency} ${pending.conversionInfo.original} · rate ${pending.conversionInfo.rate.toFixed(4)})`] : []),
+    ...(pending.driveShareLink ? [`View Receipt: ${pending.driveShareLink}`] : []),
+    `View Sheet: ${sheetUrl(sheetId)}`,
+    ...(watchLine ? ['', watchLine] : []),
+    '',
+    hints.join(' · '),
+  ].join('\n');
+
+  // R10: expose Edit / Undo as buttons alongside the text hints.
+  return ctx.send(summary, kbLoggedActions());
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -1137,16 +1266,19 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
     // ── Split flow: itemized receipt from a configured split vendor (Costco,
     // Amazon…) OR a wallet-triggered split awaiting its receipt. Splits the
     // receipt across categories instead of logging one lump sum.
-    const { blobs: splitPendingBlobs } = await store.list({ prefix: `split_pending:${userId}:` });
-    const hasSplitPending = (splitPendingBlobs || []).length > 0;
-    const isSplitVendor = matchesSplitVendor(data.store_name, settings.splitReceiptVendors || []);
-    if (!data.is_transfer && Array.isArray(data.items) && data.items.length > 0 && (isSplitVendor || hasSplitPending)) {
-      const pendingKey = hasSplitPending ? splitPendingBlobs[0].key : null;
+    const itemised = !data.is_transfer && Array.isArray(data.items) && data.items.length > 0;
+    const vendors = settings.splitReceiptVendors || [];
+    const match = itemised ? await matchSplitCharge(store, userId, data, vendors) : null;
+    if (match && isForeign(data)) {
+      await drivePromise;
+      return ctx.send(`I couldn't convert this ${data.currency} receipt to dollars, so I can't split it yet. ${match.blob.vendor} · $${Number(match.blob.amount).toFixed(2)} is still waiting. Send the receipt again later, or tap SKIP to log it as one expense.`);
+    }
+    if (itemised && !isForeign(data) && (match || matchesSplitVendor(data.store_name, vendors))) {
       // The split flow threads driveResult through its own per-category blobs,
       // so it needs the real value rather than a deferred patch.
       const driveResult = await drivePromise;
       return await handleSplitFlow(ctx, {
-        data, year, month, conversionInfo, baseReceiptId, driveResult, pendingKey,
+        data, year, month, conversionInfo, baseReceiptId, driveResult, match,
       });
     }
 
@@ -1154,6 +1286,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
     // then patch the ids in. The user sees the prompt a full Drive round-trip
     // sooner; the ids land before the handler returns.
     if (data.is_transfer) {
+      await setShown(store, userId, 'transfer', baseReceiptId);
       const transferKey = `transfer_pending:${userId}:${baseReceiptId}`;
       await store.setJSON(transferKey, {
         id: baseReceiptId, phone: userId, mediaType, base64,
@@ -1175,6 +1308,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
       status: 'awaiting_confirmation',
     });
 
+    await setShown(store, userId, 'confirm', baseReceiptId);
     console.log(`bot-core: receipt ${baseReceiptId} extracted for ${userId} — ${data.store_name} $${data.total_amount}`);
 
     // On a hit the prompt leads with the warning and the affirmative button
@@ -1192,7 +1326,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
     // kbYesCancel pair, plus the Edit button. Edit was previously only offered on
     // batch items, so a single receipt could only be logged or thrown away —
     // even though the edit handlers already supported it.
-    const sent = await ctx.send(promptText, dups.length > 0 ? kbLogAnywayReceipt() : kbConfirmReceipt());
+    const sent = await ctx.send(promptText, dups.length > 0 ? kbLogAnywayReceipt(baseReceiptId) : kbConfirmReceipt(baseReceiptId));
     // Perceived latency ends at the send; Drive now lands after it.
     console.log(`bot-core: timing ${baseReceiptId} extract=${tExtract}ms toPrompt=${Date.now() - t0}ms`);
     await attachDriveResult(store, confirmKey, drivePromise);
@@ -1258,6 +1392,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
   // and fired a redundant FX call).
   // `first` is already in scope — hoisted above for the Drive folder path.
   const firstItemId = `${baseReceiptId}_000`;
+  await setShown(store, userId, 'confirm', firstItemId);
   const firstBlob = await store.get(`confirm:${userId}:${firstItemId}`, { type: 'json' });
   const firstConvInfo = firstBlob?.conversionInfo || null;
   if (first.is_transfer) {
@@ -1265,7 +1400,7 @@ export async function handleMediaMessage(ctx, base64, mediaType) {
   }
   return ctx.send(
     buildConfirmPrompt(first, firstConvInfo, { index: 1, total: batchTotal }),
-    kbBatchReceipt()
+    kbBatchReceipt(firstItemId)
   );
 }
 
@@ -1401,35 +1536,95 @@ async function resolveSplitItems(rawItems, vendorName) {
 }
 
 /**
- * Start (or resume into) a split: classify line items, auto-group the confident
- * ones, and ask the user category-by-category for the rest. State lives in
- * `split_confirm:<userId>:<id>`.
+ * The waiting wallet charge this receipt belongs to: { key, blob, exact }, or
+ * null. Same store and same amount is `exact`; same store with another amount
+ * (tip, partial shipment, misread total) is a question for the user. A receipt
+ * whose store can't be read matches on the amount alone.
  */
-/**
- * Return the freshest still-live split_confirm state for a user, deleting any
- * that have aged past SPLIT_TTL_MS along the way. This stops a half-finished
- * split from hijacking every later message, and keeps the newest split
- * authoritative when more than one somehow exists. Returns { key, state } or null.
- */
-export async function getActiveSplit(store, userId) {
-  const { blobs } = await store.list({ prefix: `split_confirm:${userId}:` });
-  if (!blobs || blobs.length === 0) return null;
-  let best = null;
-  for (const b of blobs) {
-    const state = await store.get(b.key, { type: 'json' }).catch(() => null);
-    const age = state?.receivedAt ? Date.now() - new Date(state.receivedAt).getTime() : Infinity;
-    if (!state || age > SPLIT_TTL_MS) {
-      await store.delete(b.key).catch(() => {});
-      continue;
-    }
-    if (!best || new Date(state.receivedAt) > new Date(best.state.receivedAt)) {
-      best = { key: b.key, state };
-    }
-  }
-  return best;
+async function matchSplitCharge(store, userId, data, vendors) {
+  const { blobs } = await store.list({ prefix: `split_pending:${userId}:` });
+  const group = (name) => vendors.find(v => matchesSplitVendor(name, [v]));
+  const sameStore = (name) => !data.store_name || fuzzyNamesMatch(name, data.store_name)
+    || (group(name) && group(name) === group(data.store_name));
+  const candidates = (await Promise.all((blobs || []).map(async ({ key }) => ({ key, blob: await store.get(key, { type: 'json' }) }))))
+    .filter(c => c.blob && sameStore(c.blob.vendor))
+    .map(c => ({ ...c, off: Math.abs(Number(c.blob.amount) - Number(data.total_amount)) }))
+    .sort((a, b) => a.off - b.off);
+  const [best] = candidates;
+  if (!best) return null;
+  const exact = best.off < 0.01;
+  return exact || data.store_name ? { key: best.key, blob: best.blob, exact } : null;
 }
 
-async function handleSplitFlow(ctx, { data, year, month, conversionInfo, baseReceiptId, driveResult, pendingKey }) {
+/** Every split started and not finished, the last one touched first. */
+async function heldSplits(store, userId) {
+  const { blobs } = await store.list({ prefix: `split_confirm:${userId}:` });
+  const all = await Promise.all((blobs || []).map(async ({ key }) => ({ key, state: await store.get(key, { type: 'json' }).catch(() => null) })));
+  return all.filter(s => s.state).sort((a, b) => splitTouched(b.state) - splitTouched(a.state));
+}
+
+const splitTouched = (state) => Date.parse(state.touchedAt || state.receivedAt) || 0;
+
+/**
+ * The split the user is in the middle of, as { key, state }, or null. One left
+ * alone past SPLIT_TTL_MS no longer answers a typed YES, so it can't hijack
+ * later messages, but it stays held: its charge is in no sheet yet.
+ */
+export async function getActiveSplit(store, userId) {
+  const [latest] = await heldSplits(store, userId);
+  return latest && Date.now() - splitTouched(latest.state) <= SPLIT_TTL_MS ? latest : null;
+}
+
+/** Continue / YES / Same purchase / Separate under one particular split. */
+async function handleSplitButton(ctx, action, id) {
+  const { store, userId } = ctx;
+  const key = `split_confirm:${userId}:${id}`;
+  return await once(ctx, key, async () => {
+    const state = await store.get(key, { type: 'json' });
+    if (!state) return ctx.send(SPLIT_GONE);
+    // Continue on a partly saved split means "try the rest again".
+    if (action === 'YES' || Object.keys(state.logged || {}).length) return await finalizeSplit(ctx, key);
+    if (action !== 'GO' && state.matchAsk) {
+      const pendingKey = `split_pending:${userId}:${state.matchAsk}`;
+      state.matchAsk = null;
+      if (action === 'SAME') {
+        const charge = await store.get(pendingKey, { type: 'json' });
+        if (!charge) {
+          await store.setJSON(key, state);
+          return ctx.send(
+            `That ${state.vendor} charge is no longer waiting, so it may already be logged. Log this receipt as well?`,
+            kbSplitResume(id));
+        }
+        takeCharge(state, charge);
+        await store.setJSON(key, state);   // before the delete: one of the two must always hold it
+        await store.delete(pendingKey);
+      }
+    }
+    return await askNextSplitItem(ctx, key, state);
+  });
+}
+
+const SPLIT_GONE = 'That split was already logged or cancelled.';
+
+/** Make `state` the split of a waiting wallet charge. The bank's amount wins. */
+function takeCharge(state, charge) {
+  state.charge = charge;
+  state.totalAmount = state.amount = charge.amount;
+  state.createdAt = charge.createdAt || state.createdAt;
+  state.paymentMethod ||= charge.paymentMethod || '';
+  if (!state.txDate && charge.txDate) {
+    state.txDate = charge.txDate;
+    state.year = charge.year;
+    state.month = charge.month;
+  }
+}
+
+/**
+ * Start a split: classify line items, auto-group the confident ones, and ask the
+ * user category-by-category for the rest. State lives in
+ * `split_confirm:<userId>:<id>` until it is logged or cancelled.
+ */
+async function handleSplitFlow(ctx, { data, year, month, conversionInfo, baseReceiptId, driveResult, match }) {
   const { store, userId } = ctx;
 
   const vendorName = data.store_name || 'Unknown';
@@ -1462,14 +1657,21 @@ async function handleSplitFlow(ctx, { data, year, month, conversionInfo, baseRec
     currentIndex: 0,
     // Unit prices and item numbers for the Costco price check; null otherwise.
     costco: costcoReceiptFrom(data),
+    amount: data.total_amount,
     receivedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
   };
-
-  // Wallet-triggered splits leave a split_pending marker — consume it now.
-  if (pendingKey) await store.delete(pendingKey).catch(() => {});
+  if (match?.exact) takeCharge(state, match.blob);
+  else if (match) {
+    state.matchAsk = match.blob.id;
+    state.matchAmount = match.blob.amount;
+    state.matchVendor = match.blob.vendor;
+  }
 
   const key = `split_confirm:${userId}:${baseReceiptId}`;
   await store.setJSON(key, state);
+  // The charge now lives in the split. Only after the save, so it is never in neither.
+  if (match?.exact) await store.delete(match.key);
   console.log(`bot-core: split started for ${userId} — ${state.vendor} $${state.totalAmount} (${autoItems.length} auto, ${toAsk.length} to ask)`);
 
   return await askNextSplitItem(ctx, key, state);
@@ -1477,11 +1679,19 @@ async function handleSplitFlow(ctx, { data, year, month, conversionInfo, baseRec
 
 /** Ask about the next uncategorized item, or show the summary if all are done. */
 async function askNextSplitItem(ctx, key, state) {
-  const { store } = ctx;
+  const { store, userId } = ctx;
+  state.touchedAt = new Date().toISOString();
+  await store.setJSON(key, state);
+  await setShown(store, userId, 'split', state.id);
 
+  if (state.matchAsk) {
+    return ctx.send(
+      `This ${state.vendor} receipt is $${Number(state.totalAmount).toFixed(2)}. ` +
+      `${state.matchVendor} · $${Number(state.matchAmount).toFixed(2)} is waiting for a receipt. Same purchase?`,
+      kbSplitSame(state.id));
+  }
   if (state.currentIndex >= state.items.length) {
-    await store.setJSON(key, state);
-    return ctx.send(buildSplitSummary(state), kbYesCancel());
+    return ctx.send(buildSplitSummary(state), kbSplitSummary(state.id));
   }
 
   const item = state.items[state.currentIndex];
@@ -1493,8 +1703,7 @@ async function askNextSplitItem(ctx, key, state) {
     `Item ${state.currentIndex + 1} of ${state.items.length}: ${item.name} — $${Number(item.amount).toFixed(2)}`,
     'Which category?',
   ];
-  await store.setJSON(key, state);
-  return ctx.send(lines.join('\n'), kbSplitCategory(state.currentIndex, CATEGORIES, item.suggestion));
+  return ctx.send(lines.join('\n'), kbSplitCategory(state.currentIndex, CATEGORIES, item.suggestion, state.id));
 }
 
 /**
@@ -1532,37 +1741,41 @@ async function handleCategoryPick(ctx, text) {
         ],
       );
     }
-    // The check took a moment: a second tap may have logged it meanwhile.
-    if (!await store.get(key, { type: 'json' }).catch(() => pending)) {
-      return ctx.send('That charge is no longer waiting — it may have been logged or cancelled already.');
-    }
   }
 
-  try {
-    const { uuid, sheetId } = await appendExpense({
-      category,
-      vendor: pending.vendor,
-      amount: pending.amount,
-      txDate: pending.txDate,
-      sheetId: pending.sheetId,
-      monthName: pending.monthName,
-      paymentMethod: pending.paymentMethod || '',
-      channel: 'wallet',
-    });
-    await store.delete(key);
-    await store.setJSON(`lastlog:${userId}`, {
-      uuid, category, vendor: pending.vendor, amount: pending.amount,
-      sheetId, monthName: pending.monthName,
-      loggedAt: new Date().toISOString(),
-    });
-    console.log(`bot-core: CATFIX logged ${pending.vendor} $${pending.amount} as ${category} for ${userId}`);
-    return ctx.send(`Logged ${pending.vendor} · $${Number(pending.amount).toFixed(2)} as ${category}.`);
-  } catch (e) {
-    await reportError('BOT-007', e, { userId, vendor: pending?.vendor });
-    // Leave the pending blob in place so the charge isn't lost — the user can
-    // tap again once whatever broke is back.
-    return ctx.send(`Couldn't log that: ${e.message}. Tap a category again to retry. [BOT-007]`);
-  }
+  return await once(ctx, key, async () => {
+    // Read again: a second tap may have logged it meanwhile.
+    const current = await store.get(key, { type: 'json' }).catch(() => pending);
+    if (!current) {
+      return ctx.send('That charge is no longer waiting — it may have been logged or cancelled already.');
+    }
+    try {
+      const { uuid, sheetId } = await appendExpense({
+        category,
+        vendor: current.vendor,
+        amount: current.amount,
+        txDate: current.txDate,
+        sheetId: current.sheetId,
+        monthName: current.monthName,
+        paymentMethod: current.paymentMethod || '',
+        channel: 'wallet',
+        uuid: await reserveUuid(store, key, current, current.amount),
+      });
+      await store.delete(key);
+      await store.setJSON(`lastlog:${userId}`, {
+        uuid, category, vendor: current.vendor, amount: current.amount,
+        sheetId, monthName: current.monthName,
+        loggedAt: new Date().toISOString(),
+      });
+      console.log(`bot-core: CATFIX logged ${current.vendor} $${current.amount} as ${category} for ${userId}`);
+      return ctx.send(`Logged ${current.vendor} · $${Number(current.amount).toFixed(2)} as ${category}.`);
+    } catch (e) {
+      await reportError('BOT-007', e, { userId, vendor: current.vendor });
+      // Leave the pending blob in place so the charge isn't lost — the user can
+      // tap again once whatever broke is back.
+      return ctx.send(`Couldn't log that: ${e.message}. Tap a category again to retry. [BOT-007]`);
+    }
+  });
 }
 
 /**
@@ -1572,8 +1785,14 @@ async function handleCategoryPick(ctx, text) {
  * category prompt, so a failure leaves it waiting for another reply.
  */
 async function handleAmountReply(ctx, holds, amount) {
+  return await once(ctx, holds[0].key, () => saveAmountReply(ctx, holds, amount));
+}
+
+async function saveAmountReply(ctx, holds, amount) {
   const { store, userId } = ctx;
-  const [{ key, blob }, ...rest] = holds;
+  const [{ key }, ...rest] = holds;
+  const blob = await store.get(key, { type: 'json' });
+  if (!blob) return ctx.send('That charge is no longer waiting — it may have been logged already.');
   try {
     const r = await completeAmountPending({
       store, chatId: userId, key, blob, amount,
@@ -1732,18 +1951,24 @@ async function handleAuditFix(ctx, text) {
 /** Handle a `SPLITCAT:<idx>:<category>` pick from the inline keyboard. */
 async function handleSplitCategoryPick(ctx, text) {
   const { store, userId } = ctx;
-  const m = text.match(/^SPLITCAT:(\d+):(.+)$/);
+  const m = text.match(/^SPLITCAT:(\d+):([^:]+)(?::([\w-]+))?$/);
   if (!m) return; // malformed — ignore
 
   const idx = parseInt(m[1], 10);
   const category = m[2];
 
-  const active = await getActiveSplit(store, userId);
+  // Several splits can be held: the button names its own (older buttons don't).
+  const splits = await heldSplits(store, userId);
+  const active = m[3] ? splits.find(s => s.state.id.startsWith(m[3])) : splits[0];
   if (!active) {
-    return ctx.send('No active split. Send a receipt to start one.');
+    return ctx.send(m[3] ? SPLIT_GONE : 'No active split. Send a receipt to start one.');
   }
-  const key = active.key;
-  const state = active.state;
+  return await once(ctx, active.key, () => sortSplitItem(ctx, active.key, idx, category));
+}
+
+async function sortSplitItem(ctx, key, idx, category) {
+  const state = await ctx.store.get(key, { type: 'json' });
+  if (!state) return ctx.send(SPLIT_GONE);
 
   if (!CATEGORIES.includes(category)) {
     return ctx.send(`Unknown category. Choose from:\n${CATEGORIES.join(', ')}`);
@@ -1835,9 +2060,13 @@ export function buildSplitResultLines({ vendor, entries = [], allItems = [], rem
   return lines;
 }
 
-/** Log every category group as its own expense row, linked for UNDO. */
-async function finalizeSplit(ctx, key, state) {
+/** Log every category group as its own expense row, linked for UNDO. Call it through once(). */
+async function finalizeSplit(ctx, key) {
   const { store, userId } = ctx;
+  const state = await store.get(key, { type: 'json' });
+  if (!state) return ctx.send(SPLIT_GONE);
+  // YES before every item has a category would dump the rest into the largest one.
+  if (state.matchAsk || state.currentIndex < state.items.length) return await askNextSplitItem(ctx, key, state);
   const monthName = `${state.month} ${state.year}`;
 
   let sheetId;
@@ -1876,16 +2105,27 @@ async function finalizeSplit(ctx, key, state) {
   const allItems = [...(state.autoItems || []), ...state.items.filter(i => i.category)];
   const itemsByCategory = buildCategoryItems([], allItems);
 
-  for (const category of Object.keys(groups)) {
+  const toLog = Object.keys(groups).filter(c => groups[c] > 0);
+  // Fixed before the first save, so trying again can't log a category twice.
+  state.uuids ||= Object.fromEntries(toLog.map(c => [c, generateUUID(groups[c])]));
+  state.logged ||= {};
+  await store.setJSON(key, state);
+
+  const failed = [];
+  for (const category of toLog) {
     const amount = groups[category];
-    if (amount <= 0) continue;
     try {
-      const result = await appendExpense({
-        category, vendor: state.vendor, amount,
-        txDate: state.txDate, sheetId, monthName,
-        paymentMethod: state.paymentMethod || '', channel: ctx.channel,
-      });
-      entries.push({ category, uuid: result.uuid, sheetId, amount });
+      if (!state.logged[category]) {
+        const result = await appendExpense({
+          category, vendor: state.vendor, amount,
+          txDate: state.txDate, sheetId, monthName,
+          paymentMethod: state.paymentMethod || '', channel: ctx.channel,
+          uuid: state.uuids[category],
+        });
+        state.logged[category] = result.uuid;
+        await store.setJSON(key, state);
+      }
+      entries.push({ category, uuid: state.logged[category], sheetId, amount });
 
       // Key off the amount actually written (remainder already folded in), or
       // the dashboard reads back a key that was never used.
@@ -1894,12 +2134,24 @@ async function finalizeSplit(ctx, key, state) {
       });
       if (note) notes[txNoteKey(sheetId, category, state.vendor, amount)] = { ...note, splitId, receiptTotal: Number(state.totalAmount), splitCount };
     } catch (e) {
+      failed.push(category);
       await reportError('BOT-005', e, { category });
     }
   }
 
-  if (entries.length === 0) {
-    return ctx.send('Failed to log the split to the spreadsheet. Try again or use the dashboard. [BOT-005]');
+  if (failed.length > 0) {
+    // Keep the split: what didn't save is recorded nowhere else.
+    state.amount = Math.round(failed.reduce((sum, c) => sum + groups[c], 0) * 100) / 100;
+    state.touchedAt = new Date().toISOString();
+    await store.setJSON(key, state);
+    await setShown(store, userId, 'split', state.id);
+    const list = (cats) => cats.map(c => `  ${c}: $${groups[c].toFixed(2)}`);
+    return ctx.send([
+      `⚠️ ${state.vendor}: $${state.amount.toFixed(2)} of $${Number(state.totalAmount).toFixed(2)} is NOT saved yet. [BOT-005]`,
+      ...(entries.length ? ['', 'Saved:', ...list(entries.map(e => e.category))] : []),
+      '', 'Not saved:', ...list(failed),
+      '', `Tap YES to try ${entries.length ? 'just those ' : ''}again. I'll remind you if you leave it.`,
+    ].join('\n'), kbSplitSummary(state.id));
   }
 
   // Teach item memory what this receipt decided, and leave the same note the
@@ -2076,19 +2328,16 @@ async function handleSplitFixCategory(ctx, text) {
   const newSrcAmount = Math.round((srcEntry.amount - amt) * 100) / 100;
 
   // ── Mutate the sheet rows (the only step that can fail the correction) ──
-  let sourceDeleted = false;
+  // Add to the target before taking from the source, so a failure in between
+  // never leaves the item in neither row.
+  const sourceDeleted = newSrcAmount <= 0.005;   // the item was the whole source category
+  let undoTarget = null;
   try {
-    if (newSrcAmount <= 0.005) {
-      // The item was the whole source category — remove its row entirely.
-      await deleteExpenseByUUID({ category: from, uuid: srcEntry.uuid, sheetId });
-      sourceDeleted = true;
-    } else {
-      await updateExpenseAmountByUUID({ category: from, uuid: srcEntry.uuid, sheetId, amount: newSrcAmount });
-    }
-
     if (tgtEntry) {
-      const newTgtAmount = Math.round((tgtEntry.amount + amt) * 100) / 100;
-      await updateExpenseAmountByUUID({ category: toCategory, uuid: tgtEntry.uuid, sheetId, amount: newTgtAmount });
+      const { uuid } = tgtEntry;
+      const newTgtAmount = Math.round((oldTgtAmount + amt) * 100) / 100;
+      await updateExpenseAmountByUUID({ category: toCategory, uuid, sheetId, amount: newTgtAmount });
+      undoTarget = () => updateExpenseAmountByUUID({ category: toCategory, uuid, sheetId, amount: oldTgtAmount });
       tgtEntry.amount = newTgtAmount;
     } else {
       // Target category had no row in this split — create one.
@@ -2097,12 +2346,20 @@ async function handleSplitFixCategory(ctx, text) {
         txDate: log.txDate, sheetId, monthName: log.monthName,
         paymentMethod: log.paymentMethod || '', channel: ctx.channel,
       });
+      undoTarget = () => deleteExpenseByUUID({ category: toCategory, uuid: res.uuid, sheetId });
       tgtEntry = { category: toCategory, uuid: res.uuid, sheetId, amount: amt };
       log.entries.push(tgtEntry);
     }
+
+    if (sourceDeleted) await deleteExpenseByUUID({ category: from, uuid: srcEntry.uuid, sheetId });
+    else await updateExpenseAmountByUUID({ category: from, uuid: srcEntry.uuid, sheetId, amount: newSrcAmount });
   } catch (e) {
     await reportError('BOT-012', e, { flow: 'split-fix', from, to: toCategory });
-    return ctx.send('Could not move that item on the sheet. Try again or use the dashboard. [BOT-012]');
+    let undone = true;
+    if (undoTarget) await undoTarget().catch(() => { undone = false; });
+    return ctx.send(undone
+      ? 'Could not move that item on the sheet. Try again or use the dashboard. [BOT-012]'
+      : `Added ${item.name} to ${toCategory}, but couldn't take it out of ${from}. Lower the ${from} entry by $${amt.toFixed(2)} in the dashboard. [BOT-012]`);
   }
 
   // ── Update in-memory state ──────────────────────────────────────────────
@@ -2176,18 +2433,18 @@ async function handleSplitSkip(ctx, key) {
   try {
     sheetId = await getCurrentMonthSheetId(monthName);
   } catch (e) {
-    await store.delete(key);
     await reportError('SHT-002', e, { flow: 'split-skip' });
-    return ctx.send(`Could not find sheet for ${monthName}. Log this via the dashboard. [SHT-002]`);
+    return ctx.send(`Couldn't open the sheet for ${monthName}, so ${pending.vendor} is still waiting. Tap SKIP again later. [SHT-002]`);
   }
 
   const category = pending.category || 'Misc';
   let result;
   try {
+    const uuid = await reserveUuid(store, key, pending, pending.amount);
     result = await appendExpense({
       category, vendor: pending.vendor, amount: pending.amount,
       txDate: pending.txDate, sheetId, monthName,
-      paymentMethod: pending.paymentMethod || '', channel: ctx.channel,
+      paymentMethod: pending.paymentMethod || '', channel: ctx.channel, uuid,
     });
   } catch (e) {
     await reportError('SHT-009', e, { flow: 'split-skip' });
@@ -2293,12 +2550,40 @@ async function attachDriveResult(store, key, drivePromise) {
   await store.setJSON(key, blob);
 }
 
+/** Still in another currency: its amounts must not be read as dollars. */
+const isForeign = (data) => Boolean(data?.currency) && data.currency !== 'USD';
+
+const totalLine = (e, suffix = '') => (isForeign(e)
+  ? `Total: ${e.total_amount ?? '?'} ${e.currency} (couldn't convert to dollars)`
+  : `Total: $${e.total_amount ?? '?'}${suffix}`);
+
+const FOREIGN_HINT = 'Send the dollar total like "amount: 52.10", or reply YES to try converting again.';
+
+/** YES on a receipt that never got converted: try again, and show the result before saving. */
+async function retryConversion(ctx, key, pending) {
+  const info = await maybeConvertCurrency(pending.extraction);
+  if (!info) {
+    const { total_amount: amount, currency } = pending.extraction;
+    return ctx.send(`Still can't convert ${amount} ${currency} to dollars, so it isn't logged. ${FOREIGN_HINT}`, kbForPending(pending));
+  }
+  pending.conversionInfo = info;
+  await ctx.store.setJSON(key, pending);
+  return await renderPendingConfirm(ctx, pending);
+}
+
 async function maybeConvertCurrency(data) {
-  if (!data.currency || data.currency === 'USD') return null;
+  if (!isForeign(data)) return null;
   if (typeof data.total_amount !== 'number' || data.total_amount <= 0) return null;
   try {
     const info = await convertToUSD(data.total_amount, data.currency);
     data.total_amount = info.amount;
+    // The lines too, or a split would log them as if they were dollars.
+    const usd = (n) => (typeof n === 'number' ? Math.round((n / info.rate) * 100) / 100 : n);
+    for (const list of [data.items, data.discounts]) {
+      if (Array.isArray(list)) for (const line of list) if (line) line.amount = usd(line.amount);
+    }
+    if (Array.isArray(data.multi_buys)) for (const m of data.multi_buys) m.unit_price = usd(m.unit_price);
+    data.tax_amount = usd(data.tax_amount);
     // R2: mark as converted so a second call on the same object is a no-op
     // (the original currency is preserved in the returned conversionInfo).
     data.currency = 'USD';
@@ -2316,7 +2601,7 @@ function buildConfirmPrompt(data, conversionInfo, batchInfo) {
     `Store: ${data.store_name || 'Unknown'}`,
     `Date: ${data.purchase_date || 'Unknown'}`,
     `Category: ${data.reward_category || 'Misc'}`,
-    `Total: $${data.total_amount ?? '?'}`,
+    totalLine(data),
   ];
   if (data.payment_method) lines.push(`Card: ${data.payment_method}`);
   if (data.payment_method === 'Chase Sapphire Reserve' &&
@@ -2329,13 +2614,13 @@ function buildConfirmPrompt(data, conversionInfo, batchInfo) {
   }
   const DINING_CATS = new Set(['Eating Out', 'Thakkali']);
   const tipHint = DINING_CATS.has(data.reward_category) ? ', or "tip: 5.00" to add tip' : '';
-  lines.push('', 'Reply YES to log, or CANCEL', `Edit: "category: Travel", "amount: 52.10", "card: Chase", "booking: direct"${tipHint}`);
+  lines.push('', isForeign(data) ? FOREIGN_HINT : 'Reply YES to log, or CANCEL', `Edit: "category: Travel", "amount: 52.10", "card: Chase", "booking: direct"${tipHint}`);
   return lines.join('\n');
 }
 
 function buildTransferPrompt(data, conversionInfo) {
   const lines = [
-    `Transfer detected: $${data.total_amount} to ${data.store_name || 'Unknown'}`,
+    `Transfer detected: ${isForeign(data) ? `${data.total_amount} ${data.currency}` : `$${data.total_amount}`} to ${data.store_name || 'Unknown'}`,
   ];
   if (conversionInfo) {
     lines.push(`(Converted from ${conversionInfo.originalCurrency} ${conversionInfo.original} · rate ${conversionInfo.rate.toFixed(4)})`);
@@ -2369,6 +2654,7 @@ async function handleSetSalary(ctx, amountStr) {
       currentSalary: totals.salary,
       createdAt: new Date().toISOString(),
     });
+    await setShown(store, userId, 'settings');
     return ctx.send(
       `Salary is currently $${totals.salary} for ${monthName}.\nUpdate to $${amount}? Reply YES to confirm or CANCEL.`,
       kbYesCancel()
@@ -2418,6 +2704,7 @@ async function handleSetBudget(ctx, categoryInput, amountStr) {
       currentBudget: matchedCat.budget,
       createdAt: new Date().toISOString(),
     });
+    await setShown(store, userId, 'settings');
     return ctx.send(
       `${matchedCat.name} budget is currently $${matchedCat.budget} for ${monthName}.\nUpdate to $${amount}? Reply YES to confirm or CANCEL.`,
       kbYesCancel()
@@ -3277,9 +3564,11 @@ async function addExpenseFromText(ctx, input) {
     },
     year: proposal.year,
     month: proposal.month,
+    receivedAt: new Date().toISOString(),
     status: 'awaiting_confirmation',
     source: 'text',        // no receipt involved — see the summary wording below
   });
+  await setShown(store, userId, 'confirm', receiptId);
 
   const lines = [
     'Got it:',
@@ -3302,7 +3591,7 @@ async function addExpenseFromText(ctx, input) {
   // A suspected repeat gets the same buttons with a warier label, so the
   // affirmative is never a reflex tap.
   return ctx.send(lines.join('\n'),
-    proposal.dups.length ? kbLogAnywayReceipt() : kbConfirmReceipt());
+    proposal.dups.length ? kbLogAnywayReceipt(receiptId) : kbConfirmReceipt(receiptId));
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -3332,8 +3621,11 @@ async function writeMultiItem(ctx, state, item) {
   }
 
   const index = state.written.length;
-  await ctx.store.setJSON(`confirm:${ctx.userId}:mx_${String(index).padStart(3, '0')}`, {
-    id: `mx_${String(index).padStart(3, '0')}`,
+  // Its own id per message, so a second list can't overwrite one still being confirmed.
+  state.batchId ||= `mx${crypto.randomUUID().slice(0, 8)}`;
+  const id = `${state.batchId}_${String(index).padStart(3, '0')}`;
+  await ctx.store.setJSON(`confirm:${ctx.userId}:${id}`, {
+    id,
     phone: ctx.userId,
     extraction: {
       store_name: row.vendor, purchase_date: row.txDate, total_amount: row.amount,
@@ -3341,6 +3633,7 @@ async function writeMultiItem(ctx, state, item) {
       reward_category: row.category, payment_method: row.paymentMethod,
     },
     year: row.year, month: row.month,
+    receivedAt: new Date().toISOString(),
     status: 'awaiting_confirmation',
     source: 'text',
     batchIndex: index + 1,
@@ -3482,7 +3775,7 @@ async function finishMulti(ctx, state, prefixLine) {
   }
 
   // batchTotal was unknown while queueing; stamp it now so the walker can count.
-  const { blobs } = await store.list({ prefix: `confirm:${userId}:mx_` });
+  const { blobs } = await store.list({ prefix: `confirm:${userId}:${state.batchId}_` });
   for (const b of (blobs || [])) {
     const pending = await store.get(b.key, { type: 'json' });
     if (pending) await store.setJSON(b.key, { ...pending, batchTotal: total });
@@ -3494,9 +3787,10 @@ async function finishMulti(ctx, state, prefixLine) {
   const first = (blobs || []).sort((a, b) => a.key.localeCompare(b.key))[0];
   const pending = first ? await store.get(first.key, { type: 'json' }) : null;
   if (!pending) return;
+  await setShown(store, userId, 'confirm', pending.id);
   return ctx.send(
     buildConfirmPrompt(pending.extraction, null, { index: pending.batchIndex, total }),
-    kbBatchReceipt()
+    kbBatchReceipt(pending.id)
   );
 }
 
@@ -3758,6 +4052,8 @@ async function applyExtractionField(pending, field, value) {
     const res = await validateFieldValue('amount', value);
     if (!res.ok) return res;
     ex.total_amount = res.value;
+    ex.currency = 'USD';               // a typed amount is in dollars
+    pending.conversionInfo = null;
   } else if (field === 'store') {
     ex.store_name = value;
   } else if (field === 'date') {
@@ -3795,29 +4091,18 @@ function buildUpdatedPrompt(pending) {
     `Store: ${e.store_name || 'Unknown'}`,
     `Date: ${e.purchase_date || 'Unknown'}`,
     `Category: ${e.reward_category || 'Misc'}`,
-    `Total: $${e.total_amount ?? '?'}${tipLine}`,
+    totalLine(e, tipLine),
   ];
   if (e.payment_method) lines.push(`Card: ${e.payment_method}`);
   if (e.booking_method) lines.push(`Booking: Direct (4x UR)`);
-  lines.push('', 'Reply YES to log, or CANCEL');
+  lines.push('', isForeign(e) ? FOREIGN_HINT : 'Reply YES to log, or CANCEL');
   return lines.join('\n');
 }
 
-async function getCurrentPending(store, userId) {
-  // No `limit: 1` — taking the first of an unordered page can hand back a
-  // different item than the one on screen. Sort, then take the head, matching
-  // advanceBatch and the YES handler.
-  const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
-  if (!blobs || blobs.length === 0) return null;
-  const key = blobs.sort((a, b) => a.key.localeCompare(b.key))[0].key;
-  const pending = await store.get(key, { type: 'json' });
-  if (!pending) return null;
-  return { key, pending };
-}
-
-function renderPendingConfirm(ctx, pending) {
+async function renderPendingConfirm(ctx, pending, lead = '') {
+  await setShown(ctx.store, ctx.userId, 'confirm', pending.id);
   const batchInfo = pending.batchTotal ? { index: pending.batchIndex, total: pending.batchTotal } : undefined;
-  return ctx.send(buildConfirmPrompt(pending.extraction, pending.conversionInfo, batchInfo), kbForPending(pending));
+  return ctx.send(lead + buildConfirmPrompt(pending.extraction, pending.conversionInfo, batchInfo), kbForPending(pending));
 }
 
 /** Routes an `edit:*` inline-keyboard callback (the `edit:` prefix is stripped). */
@@ -3869,7 +4154,14 @@ async function handleEditCallback(ctx, rest) {
   }
 
   // ── Pending-receipt edits (operate on the current confirm blob) ──
-  const current = await getCurrentPending(store, userId);
+  // The Edit button names its receipt; the menus it opens act on that one.
+  if (rest.startsWith('menu:')) {
+    const id = rest.slice('menu:'.length);
+    if (!await store.get(`confirm:${userId}:${id}`, { type: 'json' })) return ctx.send(RECEIPT_GONE);
+    await setShown(store, userId, 'confirm', id);
+    rest = 'menu';
+  }
+  const current = await currentConfirm(store, userId);
   if (!current) return ctx.send('No pending receipt to edit. Send a receipt image first.');
   const { key, pending } = current;
 
@@ -3885,7 +4177,7 @@ async function handleEditCallback(ctx, rest) {
   }
   if (['f:amt', 'f:store', 'f:date', 'f:tip'].includes(rest)) {
     const field = { 'f:amt': 'amount', 'f:store': 'store', 'f:date': 'date', 'f:tip': 'tip' }[rest];
-    await store.setJSON(`awaiting_edit:${userId}`, { scope: 'pending', field });
+    await store.setJSON(`awaiting_edit:${userId}`, { scope: 'pending', field, key });
     const prompts = {
       amount: 'Send the new amount (e.g. 52.10):',
       store:  'Send the new store/vendor name:',
@@ -3941,9 +4233,13 @@ async function applyAwaitingEdit(ctx, text, state) {
     return await editLoggedExpense(ctx, diff);
   }
 
-  const current = await getCurrentPending(store, userId);
+  // The receipt that was being edited, even if another has arrived since.
+  const asked = state.key && await store.get(state.key, { type: 'json' });
+  if (state.key && !asked) return ctx.send(RECEIPT_GONE);
+  const current = asked ? { key: state.key, pending: asked } : await currentConfirm(store, userId);
   if (!current) return ctx.send('No pending receipt to edit. Send a receipt image first.');
   const { key, pending } = current;
+  await setShown(store, userId, 'confirm', pending.id);
   const res = await applyExtractionField(pending, state.field, value);
   if (!res.ok) {
     await store.setJSON(`awaiting_edit:${userId}`, state);     // re-prompt
@@ -4029,9 +4325,14 @@ async function handleLearnCallback(ctx, rest) {
   return ctx.send(`Got it — ${pending.vendor} goes to ${pending.category} from now on. Edit it in Settings → Smart Rules.`);
 }
 
-/** Edits an already-logged expense by delete + re-append (no in-place update
- *  primitive exists, and a category change moves the row to another sheet tab). */
+/** Edits an already-logged expense by append + delete (no in-place update
+ *  primitive exists, and a category change moves the row to another sheet tab).
+ *  Append first: a leftover duplicate can be removed, a lost expense can't. */
 async function editLoggedExpense(ctx, changes) {
+  return await once(ctx, `edit:${ctx.userId}`, () => applyLoggedEdit(ctx, changes));
+}
+
+async function applyLoggedEdit(ctx, changes) {
   const { store, userId } = ctx;
   const lastlog = await store.get(`lastlog:${userId}`, { type: 'json' }).catch(() => null);
   if (!lastlog || !lastlog.uuid) return ctx.send('No recent entry to edit.');
@@ -4048,7 +4349,7 @@ async function editLoggedExpense(ctx, changes) {
   };
 
   // A date that crosses a month boundary belongs in a different month's sheet,
-  // and this delete+re-append only ever touches lastlog.sheetId. Refuse rather
+  // and this append+delete only ever touches lastlog.sheetId. Refuse rather
   // than silently write the row into the wrong month.
   if (changes.txDate) {
     const [y, m] = String(changes.txDate).split('-');
@@ -4061,8 +4362,11 @@ async function editLoggedExpense(ctx, changes) {
     }
   }
 
+  // An entry removed in the dashboard must not come back as an edited copy.
   try {
-    await deleteExpenseByUUID({ category: lastlog.category, uuid: lastlog.uuid, sheetId: lastlog.sheetId });
+    if (!await expenseRowExists({ category: lastlog.category, uuid: lastlog.uuid, sheetId: lastlog.sheetId })) {
+      throw new Error(`Row with UUID ${lastlog.uuid} not found`);
+    }
   } catch (e) {
     await reportError('SHT-004', e, { flow: 'edit' });
     return ctx.send('Could not edit — the entry may have changed. Check the dashboard. [SHT-004]');
@@ -4078,7 +4382,15 @@ async function editLoggedExpense(ctx, changes) {
     });
   } catch (e) {
     await reportError('SHT-009', e, { flow: 'edit' });
-    return ctx.send('Edit failed while saving. Check the dashboard. [SHT-009]');
+    return ctx.send('Edit failed while saving, so nothing was changed. Try again. [SHT-009]');
+  }
+
+  let leftover = '';
+  try {
+    await deleteExpenseByUUID({ category: lastlog.category, uuid: lastlog.uuid, sheetId: lastlog.sheetId });
+  } catch (e) {
+    await reportError('BOT-008', e, { flow: 'edit', uuid: lastlog.uuid });
+    leftover = `\n⚠️ The old ${lastlog.category} entry for $${lastlog.amount} couldn't be removed. Delete it in the dashboard so it isn't counted twice. [BOT-008]`;
   }
 
   await store.setJSON(`lastlog:${userId}`, {
@@ -4096,7 +4408,7 @@ async function editLoggedExpense(ctx, changes) {
   console.log(`bot-core: EDIT — ${next.vendor} → ${next.category} $${next.amount} by ${userId}`);
   const cardLine = next.paymentMethod ? `\nCard: ${next.paymentMethod}` : '';
   const sent = await ctx.send(
-    `✏️ Updated: ${next.vendor} · $${next.amount} (${next.category})${cardLine}`,
+    `✏️ Updated: ${next.vendor} · $${next.amount} (${next.category})${cardLine}${leftover}`,
     kbLoggedActions()
   );
 

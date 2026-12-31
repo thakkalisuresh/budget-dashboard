@@ -52,6 +52,7 @@ vi.mock('../../functions/lib/_sheets.mjs', async (importOriginal) => {
     getCurrentMonthSheetId: vi.fn(async () => 'sheet-123'),
     appendExpense:          (...a) => appendExpense(...a),
     deleteExpenseByUUID:    (...a) => deleteExpenseByUUID(...a),
+    expenseRowExists:       vi.fn(async () => true),
     getUserSettings:        (...a) => getUserSettings(...a),
     getRecentExpenses:      (...a) => getRecentExpenses(...a),
     getTotals:              vi.fn(async () => ({ salary: 5000, categories: [] })),
@@ -183,7 +184,7 @@ describe('confirm-first add', () => {
     expect(appendExpense).not.toHaveBeenCalled();
     expect(lastSent(ctx).text).toContain('Category:');
     expect(lastSent(ctx).text).toContain('Total: $53.11');
-    expect(flatButtons(lastSent(ctx).keyboard)).toEqual(expect.arrayContaining(['YES', 'CANCEL', 'edit:menu']));
+    expect(flatButtons(lastSent(ctx).keyboard)).toEqual(expect.arrayContaining(['YES:', 'CANCEL:', 'edit:menu:'].map(b => expect.stringMatching(`^${b}`))));
     expect([...mockStore.data.keys()].some(k => k.startsWith(`confirm:${USER}:`))).toBe(true);
   });
 

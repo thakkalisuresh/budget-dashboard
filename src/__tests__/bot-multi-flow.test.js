@@ -53,6 +53,7 @@ vi.mock('../../functions/lib/_sheets.mjs', async (importOriginal) => {
     getCurrentMonthSheetId: vi.fn(async () => 'sheet-123'),
     appendExpense:         (...a) => appendExpense(...a),
     deleteExpenseByUUID:   (...a) => deleteExpenseByUUID(...a),
+    expenseRowExists:      vi.fn(async () => true),
     getUserSettings:       (...a) => getUserSettings(...a),
     getRecentExpenses:     (...a) => getRecentExpenses(...a),
     getTotals:             (...a) => getTotals(...a),

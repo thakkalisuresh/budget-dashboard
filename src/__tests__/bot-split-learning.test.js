@@ -64,6 +64,8 @@ vi.mock('../../functions/lib/_sheets.mjs', async () => {
   return {
     getCurrentMonthSheetId: async () => 'sheet-may',
     appendExpense: async (e) => { sheets.expenses.push(e); return { uuid: `uuid-${sheets.expenses.length}` }; },
+    generateUUID: (amount) => `tx_${Math.round(amount * 100)}_${sheets.expenses.length}`,
+    expenseRowExists: async () => true,
     deleteExpenseByUUID: async ({ category, uuid }) => { sheets.deleted.push({ category, uuid }); return {}; },
     updateExpenseAmountByUUID: async ({ category, uuid, amount }) => { sheets.updated.push({ category, uuid, amount }); return { sheetTab: category, rowIndex: 0 }; },
     getTotals: async () => ({ salary: 0, categories: {} }),
