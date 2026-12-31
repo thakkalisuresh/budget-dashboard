@@ -12,9 +12,13 @@ import { codedError } from './errorCodes.js';
 export async function addOrUpdateExpense(
   categoryName, vendorName, amount, accessToken, sheetId, monthName,
   source = 'manual', txDate = null, paymentMethod = '', bookingMethod = '',
+  uuid = null, // set by offline replay, so a retry can't write the same expense twice
 ) {
   if (!navigator.onLine) {
-    enqueue({ type: 'add_expense', payload: { categoryName, vendorName, amount, monthName, source, txDate, paymentMethod } });
+    enqueue({ type: 'add_expense', payload: {
+      categoryName, vendorName, amount, sheetId, monthName, source,
+      txDate: coerceTxDate(txDate), paymentMethod, bookingMethod,
+    } });
     return { queued: true };
   }
 
@@ -24,6 +28,11 @@ export async function addOrUpdateExpense(
   const values   = await fetchRaw(sheetId, config.sheet, accessToken);
   const dataRows = values.slice(1);
   const isV2     = detectV2(values, monthName);
+
+  if (uuid && values.some(r => r?.includes(uuid))) {
+    invalidateDetailCache(sheetId, categoryName);
+    return;
+  }
 
   let month, year;
   if (monthName) {
@@ -36,7 +45,7 @@ export async function addOrUpdateExpense(
     year  = now.getFullYear();
   }
 
-  const newUUID = generateTransactionUUID(amount);
+  const newUUID = uuid || generateTransactionUUID(amount);
 
   if (isV2) {
     const dateVal      = coerceTxDate(txDate);

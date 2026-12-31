@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
-import { getQueue, dequeue, updateRetries } from './offlineQueue.js';
+import { getQueue } from './offlineQueue.js';
+import { replayQueue } from './offlineReplay.js';
 import { addOrUpdateExpense } from './useExpense.js';
 
-export function useOfflineSync({ user, selectedSheetId, refresh, setSessionExpired }) {
+export function useOfflineSync({ user, months, refresh, setSessionExpired }) {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [syncedCount, setSyncedCount] = useState(0);
 
@@ -22,22 +23,12 @@ export function useOfflineSync({ user, selectedSheetId, refresh, setSessionExpir
 
   const processQueue = useCallback(async () => {
     if (!user.accessToken) return;
-    const items = getQueue();
-    if (items.length === 0) return;
+    if (getQueue().length === 0) return;
 
-    let successCount = 0;
     const drain = async () => {
-      for (const item of items) {
-        if (item.type !== 'add_expense') continue;
-        try {
-          const { categoryName, vendorName, amount, monthName, source } = item.payload;
-          await addOrUpdateExpense(categoryName, vendorName, amount, user.accessToken, selectedSheetId, monthName, source);
-          dequeue(item.id);
-          successCount++;
-        } catch {
-          updateRetries(item.id, item.retries + 1);
-        }
-      }
+      const successCount = await replayQueue({
+        accessToken: user.accessToken, months, addExpense: addOrUpdateExpense,
+      });
       if (successCount > 0) {
         setSyncedCount(successCount);
         refresh();
@@ -52,15 +43,17 @@ export function useOfflineSync({ user, selectedSheetId, refresh, setSessionExpir
     } else {
       await drain();
     }
-  }, [user, selectedSheetId, refresh]);
+  }, [user, months, refresh]);
 
-  // Run queue when we come back online with a real token
+  // Run the queue whenever we are online with a real token. An offline session
+  // gets its token some time AFTER the connection returns, and older queued items
+  // need the month list, so all three can be the last to arrive.
   useEffect(() => {
     if (!isOnline || !user.accessToken) return;
     const queue = getQueue();
     if (queue.length === 0) return;
     processQueue();
-  }, [isOnline]);
+  }, [isOnline, user.accessToken, months]);
 
   // Background sync message from service worker (fires even when app is in background)
   useEffect(() => {

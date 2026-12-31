@@ -247,7 +247,7 @@ function Dashboard({ auth }) {
   } = useBudgetSummary(data, expenses, nonMonthlyItems);
 
   // ── Online / Offline ──────────────────────────────────────────────────────────
-  const { isOnline, syncedCount, clearSyncedCount } = useOfflineSync({ user, selectedSheetId, refresh, setSessionExpired });
+  const { isOnline, syncedCount, clearSyncedCount } = useOfflineSync({ user, months, refresh, setSessionExpired });
 
   useEffect(() => {
     if (!syncedCount) return;
