@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { SHEET_MAP, ensurePersonSplitSheet } from './sheetsApi.js';
 import { requestDriveToken } from './driveAuth.js';
 import { MOCK_MONTHS } from './mockData.js';
+import { sortMonthsNewestFirst } from './monthList.js';
 
 const DEV_MOCK = import.meta.env.DEV && import.meta.env.VITE_DEV_MOCK === 'true';
 
@@ -29,15 +30,7 @@ async function fetchMonths(accessToken) {
     .filter(r => r[0] && r[1])
     .map(r => ({ name: String(r[0]), sheetId: String(r[1]) }));
 
-  // Sort newest first — parse "April 2026" into a comparable date
-  months.sort((a, b) => {
-    const toDate = name => {
-      try { return new Date(`${name} 1`).getTime(); } catch { return 0; }
-    };
-    return toDate(b.name) - toDate(a.name);
-  });
-
-  return months;
+  return sortMonthsNewestFirst(months);
 }
 
 /** Copy the template sheet via Drive API, returns new sheet ID */
@@ -281,7 +274,7 @@ export function useMonths(accessToken, allowedEmails = []) {
     await shareSheetWithUsers(newSheetId, allowedEmails, driveToken);
     await appendMonthEntry(name, newSheetId, accessToken);
     const newMonth = { name, sheetId: newSheetId };
-    setMonths(prev => [...prev, newMonth]);
+    setMonths(prev => sortMonthsNewestFirst([...prev, newMonth]));
     return newMonth;
   };
 

@@ -9,8 +9,10 @@ const getPdfParsers = () => Promise.all([
   import('./pdfParsers.js'),
   import('./claudePdfParser.js'),
 ]);
-import { runDeduplication, reconcileFingerprint } from './reconcileDedup.js';
-import { getAllCategoryNames, fetchDetailRows, updateVendorAmounts, fuzzyNamesMatch } from './sheetsApi.js';
+import { runDeduplication, reconcileFingerprint, removeCredited } from './reconcileDedup.js';
+import { getAllCategoryNames, fetchDetailRows, updateVendorAmounts, checkExistingExpense } from './sheetsApi.js';
+import { monthForDate, saveMonthNote } from './monthList.js';
+import { invalidateLedger } from './ledgerCache.js';
 import { applyCardRules } from './smartRules.js';
 import { addOrUpdateExpense } from './useExpense.js';
 
@@ -328,7 +330,7 @@ function TransferRow({ tx, decision, onChange, categories }) {
 }
 
 // Cross-month row
-function CrossMonthRow({ tx, decision, onChange, categories }) {
+function CrossMonthRow({ tx, note, decision, onChange, categories }) {
   return (
     <div className="px-4 py-3 flex items-center gap-3">
       <div className="flex-1 min-w-0">
@@ -338,6 +340,7 @@ function CrossMonthRow({ tx, decision, onChange, categories }) {
             <CategorySelect value={decision?.category ?? tx.suggestedCategory ?? 'Misc'} onChange={v => onChange({ category: v })} categories={categories} />
           )}
           <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{formatDate(tx.date)}</span>
+          {decision?.action === 'import' && note && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>{note}</span>}
         </div>
       </div>
       <div className="flex flex-col items-end gap-2 flex-shrink-0">
@@ -456,17 +459,6 @@ const STATUS_CONFIG = {
   cross_month:    { label: 'Other month',    style: { background: 'oklch(65% 0.16 220 / 12%)', color: 'oklch(50% 0.18 220)' },  dot: 'bg-blue-500' },
 };
 
-// ── Credit application helper ─────────────────────────────────────────────────
-
-function applyCredit(amounts, creditAmount) {
-  // Try to remove an exact-matching amount first
-  const exactIdx = amounts.findIndex(a => Math.abs(a - creditAmount) < 0.01);
-  if (exactIdx >= 0) return amounts.filter((_, i) => i !== exactIdx);
-  // No exact match — subtract from total
-  const newTotal = amounts.reduce((a, b) => a + b, 0) - creditAmount;
-  return newTotal <= 0 ? [] : [parseFloat(newTotal.toFixed(2))];
-}
-
 function initDecisions(annotated) {
   const d = {};
   for (const tx of annotated) {
@@ -490,7 +482,7 @@ function initDecisions(annotated) {
   return d;
 }
 
-export function ReconcileDialog({ monthName, sheetId, accessToken, onClose, onComplete, smartRules = [], cardRules = [], reconciledFingerprints = [], onAddFingerprints, onInvestContribution }) {
+export function ReconcileDialog({ monthName, sheetId, months = [], accessToken, onClose, onComplete, smartRules = [], cardRules = [], reconciledFingerprints = [], onAddFingerprints, onInvestContribution }) {
   const [step, setStep]             = useState('upload'); // 'upload'|'deduping'|'deduped'|'review'|'importing'|'done'
   const [files, setFiles]           = useState([]);
   const [dragging, setDragging]     = useState(false);
@@ -610,6 +602,7 @@ export function ReconcileDialog({ monthName, sheetId, accessToken, onClose, onCo
     setStep('importing');
 
     let imported = 0, creditsApplied = 0, skipped = 0, failed = 0;
+    const done = []; // only these are remembered, so a failed import can be retried
 
     for (const tx of annotated) {
       const d = decisions[tx.id];
@@ -622,18 +615,32 @@ export function ReconcileDialog({ monthName, sheetId, accessToken, onClose, onCo
           const category = d.category || tx.suggestedCategory || 'Misc';
           const vendor   = (d.vendor || tx.vendor).trim();
           const card     = applyCardRules(vendor, category, cardRules) || '';
-          await addOrUpdateExpense(category, vendor, tx.amount, accessToken, sheetId, monthName, 'import', null, card);
+          // A line dated in another month goes to that month's sheet, if there is one
+          const target   = monthForDate(months, tx.date, { sheetId, name: monthName });
+          if (target.sheetId !== sheetId) {
+            // Deduplication only looked at this month's sheet
+            if (await checkExistingExpense(category, vendor, tx.amount, accessToken, target.sheetId)) {
+              done.push(tx);
+              skipped++;
+              setImportProgress(prev => ({ ...prev, current: prev.current + 1 }));
+              continue;
+            }
+            invalidateLedger(target.sheetId);
+          }
+          await addOrUpdateExpense(category, vendor, tx.amount, accessToken, target.sheetId, target.name, 'import', tx.date, card);
           // Mirror Investment-category imports into the Invest tab (fire-and-forget)
           if (category === 'Investment') onInvestContribution?.({ vendor, amount: tx.amount, txDate: tx.date || null });
           imported++;
+          done.push(tx);
         } else if (d.action === 'apply' && tx.matchedCategory && tx.matchedVendor) {
-          const rows = await fetchDetailRows(tx.matchedCategory, accessToken, sheetId);
-          const row  = rows.find(r => fuzzyNamesMatch(r.description, tx.matchedVendor));
-          if (row) {
-            const prevTotal  = row.amounts.reduce((a, b) => a + b, 0);
-            const newAmounts = applyCredit(row.amounts, tx.amount);
-            await updateVendorAmounts(tx.matchedCategory, row.rowIndex, newAmounts, accessToken, sheetId, tx.matchedVendor, prevTotal);
+          const rows  = await fetchDetailRows(tx.matchedCategory, accessToken, sheetId, monthName);
+          const match = removeCredited(rows, tx.matchedVendor, tx.amount);
+          if (match) {
+            const { row, amounts, uuids } = match;
+            const prevTotal = row.amounts.reduce((a, b) => a + b, 0);
+            await updateVendorAmounts(tx.matchedCategory, row.rowIndex, amounts, accessToken, sheetId, row.description, prevTotal, uuids, row._v2, row);
             creditsApplied++;
+            done.push(tx);
           } else {
             skipped++;
           }
@@ -646,12 +653,7 @@ export function ReconcileDialog({ monthName, sheetId, accessToken, onClose, onCo
     }
 
     // Persist fingerprints for all successfully imported transactions
-    const newFingerprints = annotated
-      .filter(tx => {
-        const d = decisions[tx.id];
-        return d?.action === 'import' || d?.action === 'apply';
-      })
-      .map(tx => reconcileFingerprint(tx.vendor, tx.amount));
+    const newFingerprints = done.map(reconcileFingerprint).filter(Boolean);
     if (newFingerprints.length > 0) onAddFingerprints?.(newFingerprints);
 
     setImportSummary({ imported, creditsApplied, skipped, failed });
@@ -898,7 +900,7 @@ export function ReconcileDialog({ monthName, sheetId, accessToken, onClose, onCo
                   onSkipAll={() => setAllInGroup(crossTxs.map(t => t.id), 'skip')}
                 >
                   {crossTxs.map(tx => (
-                    <CrossMonthRow key={tx.id} tx={tx} decision={decisions[tx.id]}
+                    <CrossMonthRow key={tx.id} tx={tx} note={saveMonthNote(months, tx.date, { sheetId, name: monthName })} decision={decisions[tx.id]}
                       onChange={p => updateDecision(tx.id, p)} categories={categories} />
                   ))}
                 </ReviewSection>

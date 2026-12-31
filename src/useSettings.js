@@ -76,7 +76,7 @@ export const DEFAULT_SETTINGS = {
   smartRules:              [],  // [{ id, pattern, category }]
   messages:                [],  // [{ id, type, title, body, timestamp, read }]
   pushHour:                20,  // preferred local hour for daily push (18-22)
-  reconciledFingerprints:  [],  // ["vendor_amount", ...] — tracks imported reconciliation tx
+  reconciledFingerprints:  [],  // ["vendor_amount_date_type", ...] — tracks imported reconciliation tx
   // ── Invest tab ──
   investSheetId:     null, // "Fundient Investments" spreadsheet id (provisioned on first open)
   investAccountRules: [    // Investment-category expense vendor → invest account (flow-through)

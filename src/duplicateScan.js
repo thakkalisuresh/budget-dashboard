@@ -42,6 +42,7 @@ export async function flattenTransactions(categoryNames, accessToken, sheetId, m
           vendor: row.description || '',
           date: row.date || '',
           paymentMethod: row.paymentMethod || '',
+          bookingMethod: row.bookingMethod || '',
           uuid: (row.uuids || [])[amtIndex] || '',
           // Carried so a delete can rewrite the row without re-fetching it.
           amounts: row.amounts || [],
@@ -110,7 +111,7 @@ export async function deleteTransactions(entries, accessToken, sheetId, onProgre
     try {
       await updateVendorAmounts(
         entry.category, entry.rowIndex, newAmounts, accessToken, sheetId,
-        entry.vendor, prevTotal, newUuids, entry._v2,
+        entry.vendor, prevTotal, newUuids, entry._v2, entry,
       );
       results.deleted.push(rowKey);
     } catch (e) {

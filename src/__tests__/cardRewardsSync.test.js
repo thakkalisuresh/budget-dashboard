@@ -46,15 +46,16 @@ describe('cardRewards client/server parity', () => {
     }
   });
 
-  it('getEffectiveRates agrees: null/empty → defaults, custom → custom', () => {
+  it('getEffectiveRates agrees: null/empty → defaults, custom cards override only themselves', () => {
     // No override → both fall back to identical CARD_REWARDS
     expect(server.getEffectiveRates({})).toEqual(client.getEffectiveRates({}));
     expect(server.getEffectiveRates({ cardRewardRates: null })).toEqual(client.CARD_REWARDS);
     expect(client.getEffectiveRates(null)).toEqual(client.CARD_REWARDS);
-    // Custom override → returned as-is, identically
+    // Settings saves only the cards the user changed → the rest keep their defaults
     const custom = { 'Capital One Quicksilver': { type: 'cashback', unit: '$', mccs: {}, default: 2 } };
-    expect(server.getEffectiveRates({ cardRewardRates: custom })).toEqual(custom);
-    expect(client.getEffectiveRates({ cardRewardRates: custom })).toEqual(custom);
+    const expected = { ...client.CARD_REWARDS, ...custom };
+    expect(server.getEffectiveRates({ cardRewardRates: custom })).toEqual(expected);
+    expect(client.getEffectiveRates({ cardRewardRates: custom })).toEqual(expected);
   });
 
   it('resolveMCC agrees for vendor × category combinations', () => {

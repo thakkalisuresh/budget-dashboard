@@ -17,7 +17,7 @@ function ExpenseTable({
   handleTableDragStart, handleTableDragOver, handleTableDrop, handleTableDragEnd, handleGripTouchStart,
   setIconPickerFor, setRenamingCategory, setDeletingCategory, setCategoryActionFor,
   onAddCategory, onAddExpense,
-  accessToken, sheetId, monthName, onRefresh, scanTriggerRef, smartRules, cards, cardRules, onSaveRecurring, onSaveTransactionNotes, splitReceiptVendors, userId,
+  accessToken, sheetId, monthName, months, onRefresh, scanTriggerRef, smartRules, cards, cardRules, onSaveRecurring, onSaveTransactionNotes, splitReceiptVendors, userId,
 }) {
   return (
     <div
@@ -35,6 +35,7 @@ function ExpenseTable({
             accessToken={accessToken}
             sheetId={sheetId}
             monthName={monthName}
+            months={months}
             onSuccess={onRefresh}
             activeCategories={expenses.filter(e => e.actual > 0).map(e => e.name)}
             scanTriggerRef={scanTriggerRef}

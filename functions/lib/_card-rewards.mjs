@@ -141,10 +141,8 @@ export function cardEarnsRewards(card, rates = CARD_REWARDS) {
 }
 
 export function getEffectiveRates(settings) {
-  const custom = settings && settings.cardRewardRates;
-  return (custom && typeof custom === 'object' && Object.keys(custom).length > 0)
-    ? custom
-    : CARD_REWARDS;
+  // cardRewardRates holds only the cards the user changed
+  return { ...CARD_REWARDS, ...settings?.cardRewardRates };
 }
 
 function rawRate(card, mcc, bookingMethod = 'portal', rates = CARD_REWARDS) {

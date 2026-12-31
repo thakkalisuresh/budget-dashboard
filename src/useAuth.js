@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { clearQueue } from './offlineQueue.js';
+import { sweepOnSignOut, sweepOnExpiry } from './sessionStorageSweep.js';
 import { clearDriveTokenCache } from './driveAuth.js';
 import {
   derivePinKey, aesEncrypt, aesDecrypt, ensureEncSalt,
@@ -28,16 +28,6 @@ const SESSION_TOKEN_KEY = 'budget_session_token';
  *  WebAuthn assertions don't yield key material that can decrypt it. */
 function isEncryptingRegime() {
   return !!localStorage.getItem(PIN_HASH_KEY) && !localStorage.getItem(BIOMETRIC_KEY);
-}
-
-/** Best-effort: clear every Workbox/runtime cache so financial-data responses
- *  don't linger in the Service Worker cache after sign-out. */
-async function clearAllCaches() {
-  try {
-    if (typeof caches === 'undefined') return;
-    const keys = await caches.keys();
-    await Promise.all(keys.map(k => caches.delete(k)));
-  } catch { /* non-fatal */ }
 }
 
 /** Best-effort: drop every IndexedDB database the app touched. */
@@ -330,25 +320,24 @@ export function useAuth() {
       }).catch(() => { /* non-fatal */ });
     }
     sessionStorage.removeItem(STORAGE_KEY);
-    // Sweep every budget_* key — covers per-sheet data caches, offline queue,
-    // smart-rules, custom categories, vendor domains, PIN, biometric markers, etc.
-    try {
-      const toRemove = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && (k.startsWith('budget_') || k === 'theme')) toRemove.push(k);
-      }
-      toRemove.forEach(k => localStorage.removeItem(k));
-    } catch { /* non-fatal */ }
-    // Explicit removals in case the prefix sweep missed anything
-    localStorage.removeItem(AUTH_CACHE_KEY);
     cipherKeyRef.current = null;
-    clearQueue();
     clearDriveTokenCache();
-    await clearAllCaches();
+    await sweepOnSignOut();
     await clearAllIndexedDB();
     setUser(null);
     setDenied(false);
+    setSessionExpired(false);
+  };
+
+  /** The access token ran out and couldn't be renewed. Ends the session but keeps
+   *  unsynced expenses, the PIN, biometrics and the server-side refresh session,
+   *  so signing back in picks up where they left off. */
+  const expireSession = async () => {
+    sessionStorage.removeItem(STORAGE_KEY);
+    cipherKeyRef.current = null;
+    clearDriveTokenCache();
+    await sweepOnExpiry();
+    setUser(null);
     setSessionExpired(false);
   };
 
@@ -481,7 +470,7 @@ export function useAuth() {
     if (!user?.expiresAt || user.isOfflineSession) return;
     const ms = user.expiresAt - Date.now();
     if (ms <= 0) { doScheduledRefresh(); return; }
-    const t = setTimeout(signOut, ms);
+    const t = setTimeout(expireSession, ms);
     return () => clearTimeout(t);
   }, [user?.expiresAt, user?.isOfflineSession]);
 

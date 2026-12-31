@@ -247,7 +247,7 @@ function Dashboard({ auth }) {
   } = useBudgetSummary(data, expenses, nonMonthlyItems);
 
   // ── Online / Offline ──────────────────────────────────────────────────────────
-  const { isOnline, syncedCount, clearSyncedCount } = useOfflineSync({ user, selectedSheetId, refresh, setSessionExpired });
+  const { isOnline, syncedCount, clearSyncedCount } = useOfflineSync({ user, months, refresh, setSessionExpired });
 
   useEffect(() => {
     if (!syncedCount) return;
@@ -501,7 +501,7 @@ function Dashboard({ auth }) {
 
         {/* History tab */}
         {activeTab === 'history' && (
-          <HistoryTab sheetId={selectedSheetId} accessToken={user.accessToken} onRefresh={refresh} currencySymbol={currencySymbol} refreshKey={refreshKey} />
+          <HistoryTab sheetId={selectedSheetId} accessToken={user.accessToken} monthName={selectedMonth?.name} onRefresh={() => { invalidateLedger(selectedSheetId); refresh(); }} currencySymbol={currencySymbol} refreshKey={refreshKey} />
         )}
 
         {/* Ledger tab */}
@@ -710,6 +710,7 @@ function Dashboard({ auth }) {
                 accessToken={user.accessToken}
                 sheetId={selectedSheetId}
                 monthName={selectedMonth?.name}
+                months={months}
                 onRefresh={() => { invalidateLedger(selectedSheetId); setRefreshKey(k => k + 1); refresh(); }}
                 scanTriggerRef={scanTriggerRef}
                 onSaveRecurring={item => updateSettings(prev => ({
@@ -966,6 +967,7 @@ function Dashboard({ auth }) {
 
       {showReconcile && (
         <Suspense fallback={null}><ReconcileDialog
+          months={months}
           monthName={selectedMonth?.name}
           sheetId={selectedSheetId}
           accessToken={user.accessToken}

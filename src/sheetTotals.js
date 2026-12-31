@@ -39,7 +39,7 @@ export async function updateCategoryBudget(sheetId, accessToken, { rowNum, budge
 
 export async function writeBudgetAmounts(sheetId, updates, accessToken) {
   for (const { rowNum, amount } of updates) {
-    await writeCell(sheetId, 'Totals', rowNum, 2, amount, accessToken);
+    await writeCell(sheetId, 'Totals', rowNum, 2, `=${Number(amount) || 0}-B${rowNum}`, accessToken);
   }
 }
 

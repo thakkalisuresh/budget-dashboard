@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { RefreshCw, AlertCircle, Sun, Moon, ChevronDown, Settings as SettingsIcon, LogOut, CreditCard } from 'lucide-react';
 import { ThemePicker } from './ThemePicker.jsx';
 import { StackMark } from './StackMark.jsx';
+import { confirmDiscardQueue } from './offlineQueue.js';
 
 function RelativeTime({ date }) {
   const [label, setLabel] = useState('');
@@ -177,7 +178,7 @@ function UserMenu({ user, signOut, setShowSettings, setShowReconcile, setShowUse
           )}
           <div className="h-px" style={{ background: 'var(--sur-8)' }} />
           <button
-            onClick={() => { setShowUserMenu(false); signOut(); }}
+            onClick={() => { setShowUserMenu(false); if (confirmDiscardQueue()) signOut(); }}
             className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold transition-colors duration-150 hover:bg-[var(--sur-5)]"
             style={{ color: 'var(--color-danger)' }}
           >
