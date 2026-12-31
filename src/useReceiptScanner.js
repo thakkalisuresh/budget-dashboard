@@ -134,6 +134,10 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, months = []
         }));
         const checked = await checkDuplicatesByMonth(validateCategories(withFlags), accessToken, months, openMonth, activeCategories);
         setStmtTransactions(checked);
+        // handleStatementImport carries on with whatever is queued, so leave only
+        // the files after this one — otherwise it would review this one again.
+        setQueue(prev => prev.slice(prev.indexOf(file) + 1));
+        setQueueIndex(0);
         setPhase('statement-reviewing');
         return;
       }
