@@ -9,6 +9,47 @@ import { appendHistoryEntry } from './sheetHistory.js';
 import { enqueue } from './offlineQueue.js';
 import { codedError } from './errorCodes.js';
 
+/** The Month and Year cells (cols A–B) for a sheet's rows. */
+function monthYearCells(monthName) {
+  if (monthName) {
+    const parts = monthName.split(' ');
+    return { month: parts[0], year: parseInt(parts[1]) || new Date().getFullYear() };
+  }
+  const now = new Date();
+  return { month: now.toLocaleString('en-US', { month: 'short' }), year: now.getFullYear() };
+}
+
+/** Write one V2 transaction below the last one in the tab. `values` is the tab as fetched. */
+export async function appendV2Row(sheetId, categoryName, values, monthName, tx, accessToken) {
+  const config = getEffectiveSheetMap()[categoryName];
+  const { month, year } = monthYearCells(monthName);
+  // Booking Method only on Travel/Holiday; UUID is always the last column
+  const isTravelCat = categoryName === 'Travel' || categoryName === 'Holiday';
+  const newRow = [
+    month, year, tx.date, safeText(tx.vendor), tx.amount, safeText(tx.paymentMethod || ''),
+    ...(isTravelCat ? [safeText(tx.bookingMethod || '')] : []),
+    tx.uuid,
+  ];
+
+  // Find the last row that has actual data (vendor or amount) rather than using
+  // values.length, which counts formula-only rows returned by the FORMULA render
+  // mode even when they appear visually empty (e.g. =SUM(...) in a totals row).
+  let lastDataIdx = 0;
+  for (let i = values.length - 1; i >= 1; i--) {
+    const r = values[i];
+    if (r && (r[3] || r[4])) { lastDataIdx = i; break; }
+  }
+  const nextRow  = lastDataIdx + 2;
+  const endCol   = colLetter(newRow.length - 1);
+  const rowRange = encodeURIComponent(`'${config.sheet}'!A${nextRow}:${endCol}${nextRow}`);
+  // RAW preserves the date string as text so Sheets doesn't convert it to a serial number.
+  await apiFetch(sheetId, `/values/${rowRange}?valueInputOption=RAW`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ values: [newRow] }),
+  });
+}
+
 export async function addOrUpdateExpense(
   categoryName, vendorName, amount, accessToken, sheetId, monthName,
   source = 'manual', txDate = null, paymentMethod = '', bookingMethod = '',
@@ -34,56 +75,15 @@ export async function addOrUpdateExpense(
     return;
   }
 
-  let month, year;
-  if (monthName) {
-    const parts = monthName.split(' ');
-    month = parts[0];
-    year  = parseInt(parts[1]) || new Date().getFullYear();
-  } else {
-    const now = new Date();
-    month = now.toLocaleString('en-US', { month: 'short' });
-    year  = now.getFullYear();
-  }
+  const { month, year } = monthYearCells(monthName);
 
   const newUUID = uuid || generateTransactionUUID(amount);
 
   if (isV2) {
-    const dateVal      = coerceTxDate(txDate);
-    const descColV2    = 3;
-    const amtColV2     = 4;
-    const pmColV2      = 5;
-    // Booking Method only on Travel/Holiday; UUID is always the last column
-    const isTravelCat  = categoryName === 'Travel' || categoryName === 'Holiday';
-    const bmColV2      = isTravelCat ? 6 : -1;
-    const uuidColV2    = isTravelCat ? 7 : 6;
-
-    const newRow = Array(uuidColV2 + 1).fill('');
-    newRow[0]         = month;
-    newRow[1]         = year;
-    newRow[2]         = dateVal;
-    newRow[descColV2] = safeText(vendorName);
-    newRow[amtColV2]  = amount;
-    newRow[pmColV2]   = safeText(paymentMethod || '');
-    if (bmColV2 >= 0) newRow[bmColV2] = safeText(bookingMethod || '');
-    newRow[uuidColV2] = newUUID;
-
-    // Find the last row that has actual data (vendor or amount) rather than using
-    // values.length, which counts formula-only rows returned by the FORMULA render
-    // mode even when they appear visually empty (e.g. =SUM(...) in a totals row).
-    let lastDataIdx = 0;
-    for (let i = values.length - 1; i >= 1; i--) {
-      const r = values[i];
-      if (r && (r[3] || r[4])) { lastDataIdx = i; break; }
-    }
-    const nextRow  = lastDataIdx + 2;
-    const endCol   = colLetter(uuidColV2);
-    const rowRange = encodeURIComponent(`'${config.sheet}'!A${nextRow}:${endCol}${nextRow}`);
-    // RAW preserves the date string as text so Sheets doesn't convert it to a serial number.
-    await apiFetch(sheetId, `/values/${rowRange}?valueInputOption=RAW`, {
-      method: 'PUT',
-      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values: [newRow] }),
-    });
+    const dateVal = coerceTxDate(txDate);
+    await appendV2Row(sheetId, categoryName, values, monthName, {
+      date: dateVal, vendor: vendorName, amount, paymentMethod, bookingMethod, uuid: newUUID,
+    }, accessToken);
     await appendHistoryEntry(sheetId, accessToken, {
       action: historyAction(source),
       category: categoryName, vendor: vendorName, amount, uuid: newUUID, txDate: dateVal,
@@ -165,14 +165,14 @@ export async function updateTransactionDate(categoryName, rowIndex, newDate, acc
   invalidateDetailCache(sheetId, categoryName);
 }
 
-export async function updateVendorName(categoryName, rowIndex, newName, accessToken, sheetId, oldName = '', v2 = false) {
+export async function updateVendorName(categoryName, rowIndex, newName, accessToken, sheetId, oldName = '', v2 = false, uuid = '') {
   const config   = getEffectiveSheetMap()[categoryName];
   if (!config) throw codedError('SHT-003', `Unknown category: ${categoryName}`);
   const descCol  = v2 ? 3 : config.descCol;
   await writeCell(sheetId, config.sheet, rowIndex, descCol, safeText(newName), accessToken);
   await appendHistoryEntry(sheetId, accessToken, {
     action: 'Renamed', category: categoryName, vendor: newName,
-    details: oldName ? `${oldName} → ${newName}` : '',
+    details: oldName ? `${oldName} → ${newName}` : '', uuid,
   });
   invalidateDetailCache(sheetId, categoryName);
 }
@@ -355,9 +355,8 @@ export async function moveTransactionCategory(
   invalidateDetailCache(sheetId, toCategory);
 }
 
-export async function updateVendorAmounts(
-  categoryName, rowIndex, amounts, accessToken, sheetId, vendorName = '', previousTotal = null, uuids = [], v2 = false,
-) {
+/** Rewrite a row's amounts and IDs, or clear the row when no amounts are left. */
+export async function writeRowAmounts(categoryName, rowIndex, amounts, accessToken, sheetId, uuids = [], v2 = false) {
   const config  = getEffectiveSheetMap()[categoryName];
   if (!config) throw codedError('SHT-003', `Unknown category: ${categoryName}`);
   const amtCol       = v2 ? 4 : config.amtCol;
@@ -366,10 +365,6 @@ export async function updateVendorAmounts(
 
   if (amounts.length === 0) {
     await clearRowRange(sheetId, config.sheet, rowIndex, Math.min(uuidCol + 19, 25), accessToken);
-    await appendHistoryEntry(sheetId, accessToken, {
-      action: 'Deleted', category: categoryName, vendor: vendorName,
-      amount: previousTotal,
-    });
   } else {
     await writeCell(sheetId, config.sheet, rowIndex, amtCol, v2 ? amounts[0] : buildFormula(amounts), accessToken);
     if (uuids.length > 0) {
@@ -384,11 +379,35 @@ export async function updateVendorAmounts(
         body: JSON.stringify({ values: [uuidValues] }),
       });
     }
+  }
+  invalidateDetailCache(sheetId, categoryName);
+}
+
+/**
+ * writeRowAmounts plus a History entry. `rowBefore` is the row as it was read;
+ * its ID, date and card go into History so the change can be undone exactly.
+ * Only V2 rows are recorded that way — a V1 row holds several transactions.
+ */
+export async function updateVendorAmounts(
+  categoryName, rowIndex, amounts, accessToken, sheetId, vendorName = '', previousTotal = null, uuids = [], v2 = false,
+  rowBefore = null,
+) {
+  await writeRowAmounts(categoryName, rowIndex, amounts, accessToken, sheetId, uuids, v2);
+  const identity = v2 && rowBefore ? {
+    uuid: rowBefore.uuids?.[0] || '', txDate: rowBefore.date,
+    paymentMethod: rowBefore.paymentMethod, bookingMethod: rowBefore.bookingMethod,
+  } : {};
+
+  if (amounts.length === 0) {
+    await appendHistoryEntry(sheetId, accessToken, {
+      action: 'Deleted', category: categoryName, vendor: vendorName,
+      amount: previousTotal, ...identity,
+    });
+  } else {
     const newTotal = amounts.reduce((a, b) => a + b, 0);
     await appendHistoryEntry(sheetId, accessToken, {
       action: 'Edited', category: categoryName, vendor: vendorName, amount: newTotal,
-      details: previousTotal != null ? `was: $${previousTotal.toFixed(2)}` : '',
+      details: previousTotal != null ? `was: $${previousTotal.toFixed(2)}` : '', ...identity,
     });
   }
-  invalidateDetailCache(sheetId, categoryName);
 }

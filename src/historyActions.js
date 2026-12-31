@@ -30,6 +30,15 @@ export function historyAction(source) {
 /** Every action historyAction can emit — what the ledger must reconcile against. */
 export const WRITE_ACTIONS = ['Added', 'Receipt Scan', 'Import', 'Recurring', 'Split'];
 
+/** Actions that put a new transaction in the sheet, by the web app or the bot. */
+const ADD_ACTIONS = [...WRITE_ACTIONS, 'WhatsApp Receipt', 'Telegram Receipt'];
+
+export const isAddAction = (action) => ADD_ACTIONS.includes(action);
+
+/** Actions undoHistoryEntry can reverse — the History tab offers Undo only on these. */
+export const canUndoAction = (action) => isAddAction(action) ||
+  ['Updated', 'Edited', 'Deleted', 'Renamed', 'Moved', 'Category Renamed'].includes(action);
+
 /** Short badge label per action. */
 export const METHOD_LABELS = {
   'Receipt Scan': 'Scan',

@@ -501,7 +501,7 @@ function Dashboard({ auth }) {
 
         {/* History tab */}
         {activeTab === 'history' && (
-          <HistoryTab sheetId={selectedSheetId} accessToken={user.accessToken} onRefresh={refresh} currencySymbol={currencySymbol} refreshKey={refreshKey} />
+          <HistoryTab sheetId={selectedSheetId} accessToken={user.accessToken} monthName={selectedMonth?.name} onRefresh={() => { invalidateLedger(selectedSheetId); refresh(); }} currencySymbol={currencySymbol} refreshKey={refreshKey} />
         )}
 
         {/* Ledger tab */}

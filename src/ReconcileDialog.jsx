@@ -637,7 +637,7 @@ export function ReconcileDialog({ monthName, sheetId, months = [], accessToken, 
           if (match) {
             const { row, amounts, uuids } = match;
             const prevTotal = row.amounts.reduce((a, b) => a + b, 0);
-            await updateVendorAmounts(tx.matchedCategory, row.rowIndex, amounts, accessToken, sheetId, row.description, prevTotal, uuids, row._v2);
+            await updateVendorAmounts(tx.matchedCategory, row.rowIndex, amounts, accessToken, sheetId, row.description, prevTotal, uuids, row._v2, row);
             creditsApplied++;
             done.push(tx);
           } else {

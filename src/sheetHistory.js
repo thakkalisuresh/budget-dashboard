@@ -114,7 +114,7 @@ export async function fetchHistory(sheetId, accessToken) {
       amount:        row[4] !== undefined && row[4] !== '' ? Number(row[4]) : null,
       details:       row[5] || '',
       user:          row[7] || '',
-      uuid:          row[8] || '',
+      uuid:          row[8] || row[6] || '', // bot rows keep it in col G
       txDate:        parseSheetDate(row[9]),
       paymentMethod: row[10] || '',
       bookingMethod: row[11] || '',

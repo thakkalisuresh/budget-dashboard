@@ -216,7 +216,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
     if (!newName) { setEditingVendor(null); return; }
     withSave(async () => {
       if (newName !== row.description) {
-        await updateVendorName(expense, row.rowIndex, newName, accessToken, sheetId, row.description, row._v2);
+        await updateVendorName(expense, row.rowIndex, newName, accessToken, sheetId, row.description, row._v2, row.uuids?.[0]);
         await renameNonMonthly(sheetId, accessToken, row.description, newName);
         onVendorRenamed?.(row.description, newName);
       }
@@ -242,7 +242,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
         i === editingAmount.amtIndex ? newVal : a
       );
       const prevTotal = row.amounts.reduce((a, b) => a + b, 0);
-      await updateVendorAmounts(expense, row.rowIndex, newAmounts, accessToken, sheetId, row.description, prevTotal, row.uuids || [], row._v2);
+      await updateVendorAmounts(expense, row.rowIndex, newAmounts, accessToken, sheetId, row.description, prevTotal, row.uuids || [], row._v2, row);
       setEditingAmount(null);
     });
   };
@@ -258,7 +258,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
       const newAmounts = row.amounts.filter((_, i) => i !== amtIndex);
       const newUuids   = (row.uuids || []).filter((_, i) => i !== amtIndex);
       const prevTotal  = row.amounts.reduce((a, b) => a + b, 0);
-      await updateVendorAmounts(expense, row.rowIndex, newAmounts, accessToken, sheetId, row.description, prevTotal, newUuids, row._v2);
+      await updateVendorAmounts(expense, row.rowIndex, newAmounts, accessToken, sheetId, row.description, prevTotal, newUuids, row._v2, row);
       if (newAmounts.length === 0) await unmarkNonMonthly(sheetId, accessToken, row.description);
     });
   };
@@ -267,7 +267,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
   const deleteAllAmounts = (row) => {
     withSave(async () => {
       const prevTotal = row.amounts.reduce((a, b) => a + b, 0);
-      await updateVendorAmounts(expense, row.rowIndex, [], accessToken, sheetId, row.description, prevTotal, [], row._v2);
+      await updateVendorAmounts(expense, row.rowIndex, [], accessToken, sheetId, row.description, prevTotal, [], row._v2, row);
       await unmarkNonMonthly(sheetId, accessToken, row.description);
       setDeletingVendor(null);
     });
@@ -283,9 +283,9 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
     if (!parts.length || row.amounts.length !== 1) { setSplittingRow(null); return; }
     const base = row.description;
     withSave(async () => {
-      await updateVendorAmounts(expense, row.rowIndex, [parts[0]], accessToken, sheetId, base, total, row.uuids || [], row._v2);
+      await updateVendorAmounts(expense, row.rowIndex, [parts[0]], accessToken, sheetId, base, total, row.uuids || [], row._v2, row);
       const label = installmentLabel(base, 1, n);
-      await updateVendorName(expense, row.rowIndex, label, accessToken, sheetId, base, row._v2);
+      await updateVendorName(expense, row.rowIndex, label, accessToken, sheetId, base, row._v2, row.uuids?.[0]);
       onVendorRenamed?.(base, label);
       onSaveSplitPlan?.(markPlaced(makeSplitPlan({
         category: expense, vendor: base, totalAmount: total,
@@ -369,7 +369,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
     withSave(async () => {
       if (newName !== g.vendor) {
         for (const m of g.members) {
-          await updateVendorName(expense, m.rowIndex, newName, accessToken, sheetId, m.description, m._v2);
+          await updateVendorName(expense, m.rowIndex, newName, accessToken, sheetId, m.description, m._v2, m.uuids?.[0]);
         }
         await renameNonMonthly(sheetId, accessToken, g.vendor, newName);
         onVendorRenamed?.(g.vendor, newName);
@@ -383,7 +383,7 @@ export function DetailPanel({ expense, rows, loading, onClose, accessToken, shee
     withSave(async () => {
       for (const m of g.members) {
         const prevTotal = m.amounts.reduce((a, b) => a + b, 0);
-        await updateVendorAmounts(expense, m.rowIndex, [], accessToken, sheetId, m.description, prevTotal, [], m._v2);
+        await updateVendorAmounts(expense, m.rowIndex, [], accessToken, sheetId, m.description, prevTotal, [], m._v2, m);
       }
       await unmarkNonMonthly(sheetId, accessToken, g.vendor);
       setDeletingGroup(null);

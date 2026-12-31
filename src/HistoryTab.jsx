@@ -4,6 +4,7 @@ import { fetchHistory, undoHistoryEntry, formatTxDate } from './sheetsApi.js';
 import { getEffectiveSheetMap } from './sheetHelpers.js';
 import { scanDuplicates, suggestKeeper, deleteTransactions } from './duplicateScan.js';
 import { userMessage } from './errorCodes.js';
+import { canUndoAction } from './historyActions.js';
 
 const ACTION_STYLE = {
   'Added':            { background: 'oklch(70% 0.15 145 / 12%)', color: 'var(--color-success)',       border: '1px solid oklch(70% 0.15 145 / 25%)' },
@@ -218,7 +219,7 @@ function DuplicatesPanel({ sheetId, accessToken, currencySymbol, onDeleted }) {
   );
 }
 
-export function HistoryTab({ sheetId, accessToken, onRefresh, currencySymbol = '$', refreshKey = 0 }) {
+export function HistoryTab({ sheetId, accessToken, monthName = '', onRefresh, currencySymbol = '$', refreshKey = 0 }) {
   const [entries, setEntries]       = useState([]);
   const [loading, setLoading]       = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -240,7 +241,7 @@ export function HistoryTab({ sheetId, accessToken, onRefresh, currencySymbol = '
   const handleUndo = async (entry) => {
     setUndoing(entry.id);
     try {
-      await undoHistoryEntry(sheetId, accessToken, entry);
+      await undoHistoryEntry(sheetId, accessToken, entry, monthName);
       await load(true);
       onRefresh?.();
     } catch (e) {
@@ -324,8 +325,7 @@ export function HistoryTab({ sheetId, accessToken, onRefresh, currencySymbol = '
           {sortEntries(entries, sortBy).map((entry, i) => {
             const badgeStyle = ACTION_STYLE[entry.action] ?? ACTION_STYLE['Edited'];
             const isUndoing = undoing === entry.id;
-            const NO_UNDO = new Set(['Category Added', 'Category Deleted']);
-            const canUndo = !entry.action.startsWith('Undo') && !NO_UNDO.has(entry.action);
+            const canUndo = canUndoAction(entry.action);
 
             return (
               <div key={entry.id}
