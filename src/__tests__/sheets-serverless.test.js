@@ -217,6 +217,20 @@ describe('appendExpense', () => {
     expect(result.row[2]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
 
+  it('dates an undated charge by the local day, in the same month it is filed under', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-01T03:00:00Z'));   // still 31 December, 7 PM Pacific
+    try {
+      for (const monthName of ['December 2026', undefined]) {
+        mockTokenThenApi(colAHeader, jsonResponse({ updatedRows: 1 }), jsonResponse({}));
+        const { row } = await appendExpense({ category: 'Grocery', vendor: 'Store', amount: 5, sheetId: 'sheet-id', monthName });
+        expect(row.slice(0, 3)).toEqual([monthName ? 'December' : 'Dec', 2026, '2026-12-31']);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stores bookingMethod at col H (index 7) when provided (Travel = 8-col row)', async () => {
     mockTokenThenApi(
       colAHeader,

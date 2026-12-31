@@ -4,7 +4,7 @@
  * Files in lib/ are shared modules, not standalone deployed functions.
  */
 import { getAccessToken, copyFile, shareWithEmails } from './_drive.mjs';
-import { currentMonthName } from './_time.mjs';
+import { APP_TZ, currentMonthName, currentMonthYear, localToday } from './_time.mjs';
 import { MEMORY_SHEET, MEMORY_HEADER, reduceMemoryRows } from './_item-memory.mjs';
 
 const SHEETS_API    = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -122,15 +122,12 @@ export async function appendExpense({ category, vendor, amount, txDate, sheetId,
   sheetId = sheetId || await getCurrentMonthSheetId(monthName);
   const channelLabel = channel === 'telegram' ? 'Telegram' : 'WhatsApp';
 
-  const now = new Date();
   const month = monthName
     ? monthName.split(' ')[0]
-    : now.toLocaleString('en-US', { month: 'short' });
-  const year = monthName
-    ? parseInt(monthName.split(' ')[1]) || now.getFullYear()
-    : now.getFullYear();
+    : new Date().toLocaleString('en-US', { month: 'short', timeZone: APP_TZ });
+  const year = (monthName && parseInt(monthName.split(' ')[1])) || currentMonthYear().year;
 
-  const dateVal = txDate || now.toISOString().slice(0, 10);
+  const dateVal = txDate || localToday();
 
   // V2 schema: Travel/Holiday get 8 cols (col G = bookingMethod, col H = uuid);
   // all other categories get 7 cols (col G = uuid). UUID is always last.
