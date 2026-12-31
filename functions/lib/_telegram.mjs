@@ -25,6 +25,7 @@ export function validateTelegramWebhook(req) {
 
 /* ── Send messages ── */
 
+/** Returns Telegram's response. A refusal does NOT throw: check `res.ok` when it matters. */
 export async function sendMessage(chatId, text, markup = null) {
   const body = {
     chat_id: chatId,
@@ -35,14 +36,22 @@ export async function sendMessage(chatId, text, markup = null) {
     body.reply_markup = { inline_keyboard: markup };
   }
 
-  const res = await fetch(`${TELEGRAM_API}/sendMessage`, {
+  const post = (payload) => fetch(`${TELEGRAM_API}/sendMessage`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
 
+  let res = await post(body);
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
+    let err = await res.json().catch(() => ({}));
+    // A store name with "<" in it is not valid HTML. Send it as plain text.
+    if (/can't parse entities/i.test(err.description || '')) {
+      const { parse_mode: _html, ...plain } = body;
+      res = await post(plain);
+      if (res.ok) return res;
+      err = await res.json().catch(() => ({}));
+    }
     console.error('TG-001 — Telegram sendMessage failed:', err.description || res.status);
   }
   return res;
@@ -133,14 +142,17 @@ export function kbConfirmDelete() {
    callback_data is capped at 64 bytes and category/card names contain spaces, so
    pickers encode the choice as an INDEX into the caller-supplied list. */
 
+/** With an id, a button acts on that receipt even when a newer one is waiting. */
+const forId = (action, id) => (id ? `${action}:${id}` : action);
+
 /** Receipt confirmation keyboard — YES / CANCEL plus an Edit button. */
-export function kbConfirmReceipt() {
+export function kbConfirmReceipt(id) {
   return [
     [
-      { text: '✅ YES', callback_data: 'YES' },
-      { text: '❌ CANCEL', callback_data: 'CANCEL' },
+      { text: '✅ YES', callback_data: forId('YES', id) },
+      { text: '❌ CANCEL', callback_data: forId('CANCEL', id) },
     ],
-    [{ text: '✏️ Edit', callback_data: 'edit:menu' }],
+    [{ text: '✏️ Edit', callback_data: forId('edit:menu', id) }],
   ];
 }
 
@@ -153,13 +165,13 @@ export function kbConfirmReceipt() {
  * budget, new-month and split flows, where an Edit button would be meaningless —
  * so the Edit row is added here rather than to those.
  */
-export function kbLogAnywayReceipt() {
+export function kbLogAnywayReceipt(id) {
   return [
     [
-      { text: '⚠️ Log anyway', callback_data: 'YES' },
-      { text: '❌ CANCEL', callback_data: 'CANCEL' },
+      { text: '⚠️ Log anyway', callback_data: forId('YES', id) },
+      { text: '❌ CANCEL', callback_data: forId('CANCEL', id) },
     ],
-    [{ text: '✏️ Edit', callback_data: 'edit:menu' }],
+    [{ text: '✏️ Edit', callback_data: forId('edit:menu', id) }],
   ];
 }
 
@@ -170,14 +182,14 @@ export function kbLogAnywayReceipt() {
  * queue. Plain CANCEL is deliberately absent: it used to wipe every queued item,
  * so the destructive action now has to be named explicitly.
  */
-export function kbBatchReceipt() {
+export function kbBatchReceipt(id) {
   return [
     [
-      { text: '✅ YES', callback_data: 'YES' },
-      { text: '⏭ SKIP', callback_data: 'SKIP' },
+      { text: '✅ YES', callback_data: forId('YES', id) },
+      { text: '⏭ SKIP', callback_data: forId('SKIP', id) },
     ],
     [
-      { text: '✏️ Edit', callback_data: 'edit:menu' },
+      { text: '✏️ Edit', callback_data: forId('edit:menu', id) },
       { text: '❌ CANCEL ALL', callback_data: 'CANCEL ALL' },
     ],
   ];
@@ -351,18 +363,44 @@ export function kbCategoryConfirm(pendingId, categories, suggestion = null, { st
  * Telegram's 64-byte limit). Categories are laid out two per row; an optional
  * AI-suggested category is pinned to the top row, prefixed with a ⭐.
  */
-export function kbSplitCategory(itemIndex, categories, suggestion = null) {
+export function kbSplitCategory(itemIndex, categories, suggestion = null, splitId = '') {
+  // Enough of the id to tell splits apart; the whole one could pass Telegram's 64 bytes.
+  const data = (c) => `SPLITCAT:${itemIndex}:${c}${splitId ? `:${splitId.slice(0, 8)}` : ''}`;
   const rows = [];
   if (suggestion && categories.includes(suggestion)) {
-    rows.push([{ text: `⭐ ${suggestion}`, callback_data: `SPLITCAT:${itemIndex}:${suggestion}` }]);
+    rows.push([{ text: `⭐ ${suggestion}`, callback_data: data(suggestion) }]);
   }
   const rest = categories.filter(c => c !== suggestion);
   for (let i = 0; i < rest.length; i += 2) {
-    const row = rest.slice(i, i + 2).map(c => ({ text: c, callback_data: `SPLITCAT:${itemIndex}:${c}` }));
+    const row = rest.slice(i, i + 2).map(c => ({ text: c, callback_data: data(c) }));
     rows.push(row);
   }
   rows.push([{ text: '❌ CANCEL', callback_data: 'CANCEL' }]);
   return rows;
+}
+
+/** Under a finished split's summary, and under what's left of a partly saved one. */
+export function kbSplitSummary(id) {
+  return [[
+    { text: '✅ YES', callback_data: `SPLITYES:${id}` },
+    { text: '❌ CANCEL', callback_data: 'CANCEL' },
+  ]];
+}
+
+/** Under the daily reminder for a split that was started and left. */
+export function kbSplitResume(id) {
+  return [
+    [{ text: '▶️ Continue', callback_data: `SPLITGO:${id}` }],
+    [{ text: "🚫 Don't log this", callback_data: `SPLITDROP:${id}` }],
+  ];
+}
+
+/** "Is this receipt for that waiting charge?" */
+export function kbSplitSame(id) {
+  return [[
+    { text: '✅ Same purchase', callback_data: `SPLITSAME:${id}` },
+    { text: '🧾 Separate', callback_data: `SPLITSEP:${id}` },
+  ]];
 }
 
 /**

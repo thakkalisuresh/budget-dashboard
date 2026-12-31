@@ -79,7 +79,7 @@ Safety rails (all enforced before any request is sent, and unit-tested in
 `src/__tests__/walletRoundtrip.test.js`): refuses without the required env; refuses
 a `TEST_EMAIL` that is in `REAL_EMAILS`; refuses a pasted sheet URL; refuses a
 `SETTINGS_EMAIL` that is not `PRIMARY_EMAIL`; every case carries `sheetId=TEST_SHEET_ID`
-except `month_not_found`, which uses `2031-01-15` (no real month) and can only 422;
+except `month_not_found`, which uses `2031-01-15` (no real month, and too far ahead to be held) and can only 422;
 each case uses different cents so the 2-minute duplicate guard never trips by
 accident (only the deliberate `dup_second`).
 
@@ -114,8 +114,8 @@ Do all of this in the same sitting as the run, so tomorrow's 12h nudge stays qui
 1. **Ambiguous prompts (CATFIX).** The primary chat has 🤔 prompts for `SQ *Bloom` and `AMZN Mktp US*2K4`. Tap a category on each. Expect a "Logged … as X" reply and a new row in the **test copy** (the pending blob carries the test `sheetId`), not the real sheet.
 2. **Duplicate note (DUPLOG).** Tap "➕ Log it anyway" on the ⏭ note for `Blue Bottle Coffee $12.34`. Expect a row in the test copy. Tapping again does nothing harmful ("already being logged"/"no longer waiting").
 3. **±3-day note.** The ⚠️ Possible-duplicate note for `Peet's Coffee` is informational; the row is already in the copy.
-4. **Split prompt (only if `SETTINGS_EMAIL` was set).** Tap **SKIP immediately. NEVER upload a receipt for it.**
-   The split flow re-resolves the *real* month sheet from the charge's date instead of using the test `sheetId` (`handleSplitSkip` in `functions/lib/_bot-core.mjs`; the parked blob carries no sheetId). The case is dated `2031-01-15` on purpose, so SKIP finds no month, deletes the blob and writes nothing. A `SHT-002` line in tomorrow's digest from that tap is expected.
+4. **Split prompt (only if `SETTINGS_EMAIL` was set).** Tap **"Don't log this" immediately. NEVER upload a receipt for it.**
+   The split flow re-resolves the *real* month sheet from the charge's date instead of using the test `sheetId` (`handleSplitSkip` in `functions/lib/_bot-core.mjs`; the parked blob carries no sheetId). The case is dated `2031-01-15` on purpose, so a mistaken SKIP finds no month and writes nothing; the charge then stays waiting until you tap "Don't log this".
 5. **No alert for non-purchases.** Confirm no Telegram message and, tomorrow, no digest line came from the six `np_*` cases.
 
 ### Parked-charge nudge

@@ -16,7 +16,7 @@
  */
 import { resolveCategory, isFuelVendor } from './_categorize.mjs';
 import { CATEGORIES } from './_extraction.mjs';
-import { appendExpense, getCurrentMonthSheetId, getRecentExpenses, getUserSettingsByEmail } from './_sheets.mjs';
+import { appendExpense, generateUUID, getCurrentMonthSheetId, getRecentExpenses, getUserSettingsByEmail } from './_sheets.mjs';
 import { previousMonthName } from './_time.mjs';
 import { kbCategoryConfirm } from './_telegram.mjs';
 import { tgCategoryPrompt } from './_wallet-messages.mjs';
@@ -124,7 +124,13 @@ export async function completeAmountPending({ store, chatId, key, blob, amount, 
     return { logged: false, category: decision.category };
   }
 
+  // Fixed before the first attempt, so a retry can't add a second row.
+  if (!blob.uuid) {
+    blob.uuid = generateUUID(amount);
+    await store.setJSON(key, blob);
+  }
   const { uuid, sheetId } = await appendExpense({
+    uuid: blob.uuid,
     category: decision.category,
     vendor: blob.vendor,
     amount,

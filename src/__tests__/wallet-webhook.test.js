@@ -272,9 +272,9 @@ describe('wallet-webhook — validation', () => {
     expect(appendMock.mock.calls[0][0].sheetId).toBe('resolved-month-sheet');
   });
 
-  it('422 month_not_found when the month sheet cannot be resolved', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: May 2026'));
-    const res = await call(req({ body: { ...validBody, sheetId: undefined } }));
+  it('422 month_not_found for a date too far ahead to ever get a sheet', async () => {
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: January 2031'));
+    const res = await call(req({ body: { ...validBody, date: '2031-01-15', sheetId: undefined } }));
     expect(res.status).toBe(422);
     expect(res.json.error).toBe('month_not_found');
   });
@@ -321,11 +321,11 @@ describe('wallet-webhook — categorization & write', () => {
     expect(appendMock.mock.calls[0][0].txDate).toBe(today);
   });
 
-  it('422 month_not_found when the sheet has no matching month', async () => {
-    appendMock.mockRejectedValue(new Error('No sheet found for month May 2026'));
-    const res = await call(req({ body: validBody }));
+  it('422 month_not_found when the write finds no sheet for a far-off month', async () => {
+    appendMock.mockRejectedValue(new Error('No sheet found for month: May 2031'));
+    const res = await call(req({ body: { ...validBody, date: '2031-05-15' } }));
     expect(res.status).toBe(422);
-    expect(res.json).toMatchObject({ ok: false, error: 'month_not_found', monthName: 'May 2026' });
+    expect(res.json).toMatchObject({ ok: false, error: 'month_not_found', monthName: 'May 2031' });
   });
 
   it('500 when the write fails and the charge cannot be held either', async () => {
@@ -1050,18 +1050,18 @@ describe('wallet-webhook — message on every JSON branch + rounding', () => {
   });
 
   it('422 (sheet resolution) names the transaction month', async () => {
-    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2026'));
-    const res = await call(req({ body: { ...body, sheetId: undefined } }));
+    sheetIdMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2031'));
+    const res = await call(req({ body: { ...body, date: '2031-09-10', sheetId: undefined } }));
     expect(res.status).toBe(422);
-    expect(res.json).toEqual({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName: 'September 2026',
-      message: '⚠️ No sheet for September 2026 yet — create the month in Fundient first.' });
+    expect(res.json).toEqual({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName: 'September 2031',
+      message: '⚠️ No sheet for September 2031 yet — create the month in Fundient first.' });
   });
 
   it('422 from the append itself carries the same message', async () => {
-    appendMock.mockRejectedValue(new Error('No sheet found for month September 2026'));
-    const res = await call(req({ body }));
+    appendMock.mockRejectedValue(new Error('No sheet found for month: September 2031'));
+    const res = await call(req({ body: { ...body, date: '2031-09-10' } }));
     expect(res.status).toBe(422);
-    expect(res.json.message).toBe('⚠️ No sheet for September 2026 yet — create the month in Fundient first.');
+    expect(res.json.message).toBe('⚠️ No sheet for September 2031 yet — create the month in Fundient first.');
   });
 
   it('500 write failure: message says NOT logged with the rounded amount', async () => {
@@ -1264,9 +1264,10 @@ describe('wallet-webhook — duplicate-source guard', () => {
   });
 
   it('a month-not-found 422 from the append also releases the claim', async () => {
-    appendMock.mockRejectedValueOnce(new Error('No sheet found for month September 2026'));
-    expect((await call(req({ body }))).status).toBe(422);
-    expect((await call(req({ body }))).status).toBe(200);
+    appendMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2031'));
+    const far = { ...body, date: '2031-09-10' };
+    expect((await call(req({ body: far }))).status).toBe(422);
+    expect((await call(req({ body: far }))).status).toBe(200);
   });
 
   it('an in-flight claim (<30s, never settled) blocks; an abandoned one (>30s) is taken over', async () => {
@@ -1383,8 +1384,8 @@ describe('wallet-webhook — duplicate-source guard', () => {
     });
 
     it('a month-not-found 422 releases BOTH claims', async () => {
-      appendMock.mockRejectedValueOnce(new Error('No sheet found for month September 2026'));
-      expect((await call(req({ body: tap }))).status).toBe(422);
+      appendMock.mockRejectedValueOnce(new Error('No sheet found for month: September 2031'));
+      expect((await call(req({ body: { ...tap, date: '2031-09-10' } }))).status).toBe(422);
       expect(guardKeys()).toHaveLength(0);
     });
 
@@ -1942,11 +1943,58 @@ describe('wallet-webhook — holding a charge Google refuses to save', () => {
     });
   });
 
-  it('an unknown category can never succeed, so it is not held', async () => {
+  it('holds a charge whose month has no sheet yet, and saves it once there is one', async () => {
+    const missing = new Error('No sheet found for month: December 2026');
+    sheetIdMock.mockRejectedValue(missing);
+    appendMock.mockRejectedValueOnce(missing);
+    const res = await call(req({ body: { ...tap, sheetId: undefined } }));
+    expect(res.json).toMatchObject({ ok: true, held: true, amount: 37.4 });
+    expect(res.json.message).toMatch(/No sheet for December 2026 yet.*held/);
+
+    sheetIdMock.mockResolvedValue('sheet-dec');
+    await call(req({ body: { ...tap, sheetId: undefined, amount: '10.49' } }));
+    expect(appendMock.mock.calls.at(-1)[0]).toMatchObject({ amount: 37.4, monthName: 'December 2026' });
+    expect(heldKeys()).toHaveLength(0);
+  });
+
+  it('holds a charge whose category has no usable tab', async () => {
     appendMock.mockRejectedValueOnce(new Error('Unknown category: Pets'));
     const res = await call(req({ body: tap }));
-    expect(res.status).toBe(500);
-    expect(heldKeys()).toHaveLength(0);
+    expect(res.json).toMatchObject({ ok: true, held: true });
+    expect(heldKeys()).toHaveLength(1);
+  });
+});
+
+describe('amounts and refused prompts', () => {
+  it.each([
+    ['€16,00', 16], ['16,00 EUR', 16], ['€16,5', 16.5], ['€1.234,56', 1234.56], ['€1.234', 1234], ['€1,234.56', 1234.56],
+    ['₹1,234', 1234], ['₹1,00,000.00', 100000], ['$1,234.56', 1234.56], ['1,234', 1234], ['17.579999999999998', 17.58],
+  ])('reads %s as %d', async (amount, value) => {
+    convertMock.mockImplementation(async (n) => ({ amount: n, rate: 1 }));
+    const res = await call(req({ body: { ...validBody, amount } }));
+    expect(res.json.amount).toBe(value);
+  });
+
+  // fetch resolves on a 400, so a refused message used to look sent.
+  const refused = { ok: false, status: 400 };
+
+  it('logs a split charge normally when Telegram refuses the prompt', async () => {
+    vi.stubEnv('TELEGRAM_EMAIL_MAP', `${validBody.email}:111`);
+    getSettingsMock.mockResolvedValue({ splitReceiptVendors: [{ name: 'Costco', patterns: ['costco'] }] });
+    telegramSend.mockResolvedValue(refused);
+    const res = await call(req({ body: validBody }));
+    expect(res.json.split).toBeUndefined();
+    expect(appendMock).toHaveBeenCalledTimes(1);
+    expect([...splitStore.data.keys()].filter(k => k.startsWith('split_pending:'))).toEqual([]);
+  });
+
+  it('logs the best guess when Telegram refuses the category prompt', async () => {
+    vi.stubEnv('TELEGRAM_EMAIL_MAP', `${validBody.email}:111`);
+    extractMock.mockResolvedValue({ ok: true, data: { reward_category: null, store_name: 'Amazon' } });
+    telegramSend.mockResolvedValue(refused);
+    const res = await call(req({ body: { ...validBody, merchant: 'Amazon' } }));
+    expect(res.json.pendingCategory).toBeUndefined();
+    expect(appendMock).toHaveBeenCalledTimes(1);
   });
 });
 

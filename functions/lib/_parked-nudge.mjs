@@ -1,8 +1,8 @@
 /**
  * Daily nudge for wallet charges parked in Telegram and never answered.
  *
- * A parked charge (`category_pending:` / `split_pending:`) is in no sheet until
- * someone taps, so one that goes unanswered is a missing expense. Each run
+ * A parked charge (`category_pending:` / `split_pending:` /
+ * `split_confirm:`) is in no sheet until someone taps, so one that goes unanswered is a missing expense. Each run
  * re-sends the prompt from the blob's own data to the chat in its key (the
  * CATFIX / SKIP handlers look blobs up by the tapper's chat id), and repeats
  * daily until resolved. It NEVER logs anything and never edits a blob's charge
@@ -13,10 +13,10 @@
  */
 import { getDb } from './firestore.mjs';
 import { createBotStore } from './bot-store.mjs';
-import { sendMessage, kbCategoryConfirm } from './_telegram.mjs';
+import { sendMessage, kbCategoryConfirm, kbSplitResume } from './_telegram.mjs';
 import { CATEGORIES } from './_extraction.mjs';
 import { getUserSettingsByEmail } from './_sheets.mjs';
-import { tgCategoryNudge, tgSplitNudge, tgAmountNudge } from './_wallet-messages.mjs';
+import { tgCategoryNudge, tgSplitNudge, tgSplitResumeNudge, tgAmountNudge } from './_wallet-messages.mjs';
 import { AMOUNT_PENDING_PREFIX, kbAmountPending } from './_amount-pending.mjs';
 import { isFuelVendor } from './_categorize.mjs';
 import { isStoreMissing } from './_store-name.mjs';
@@ -41,10 +41,11 @@ async function loadBlobs(store, prefix) {
 
 export async function runParkedNudge({ now = new Date(), primaryEmail = '', primaryChatId = '' } = {}) {
   const store = createBotStore(getDb());
-  const [cats, splits, holds] = await Promise.all([
+  const [cats, splits, holds, started] = await Promise.all([
     loadBlobs(store, 'category_pending:'),
     loadBlobs(store, 'split_pending:'),
     loadBlobs(store, AMOUNT_PENDING_PREFIX),
+    loadBlobs(store, 'split_confirm:'),
   ]);
 
   const ageOf = (blob, key) => {
@@ -71,6 +72,14 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
     if (age >= NUDGE_AFTER_MS) units.push({ kind: 'amt', age, ...it });
   }
 
+  // Splits started and left. Like an unanswered receipt prompt below, these are
+  // never given up on: the reminder repeats until they are finished or cancelled.
+  for (const it of started) {
+    const age = ageOf({ createdAt: it.blob.createdAt || it.blob.receivedAt }, it.key);
+    const idle = now.getTime() - Date.parse(it.blob.touchedAt || it.blob.receivedAt);
+    if (age != null && age >= NUDGE_AFTER_MS && !(idle < HOUR)) units.push({ kind: 'resume', age, ...it });
+  }
+
   // Split: group per chat, keeping list() order — the SKIP handler acts on the
   // first key of the chat's prefix, so line 1 of the message must be that one,
   // whatever its age. Sent when at least one is due.
@@ -85,8 +94,7 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
     for (const it of items) {
       const age = ageOf(it.blob, it.key);
       if (age == null) { rows.push(null); continue; }
-      if (age >= GIVE_UP_AFTER_MS) { if (!it.blob.giveUpNotedAt) gaveUp.push(it); }
-      else if (age >= NUDGE_AFTER_MS) oldestDue = Math.max(oldestDue ?? 0, age);
+      if (age >= NUDGE_AFTER_MS) oldestDue = Math.max(oldestDue ?? 0, age);
       rows.push({ id: it.blob.id, vendor: it.blob.vendor, amount: it.blob.amount, category: it.blob.category || 'Misc', parkedHours: Math.floor(age / HOUR) });
     }
     if (oldestDue != null) units.push({ kind: 'split', age: oldestDue, chatId, items: rows.filter(Boolean) });
@@ -94,7 +102,7 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
 
   units.sort((a, b) => b.age - a.age); // oldest first
 
-  const waitingIn = (chatId) => [...cats, ...splits, ...holds].filter(it => it.chatId === chatId).length;
+  const waitingIn = (chatId) => [...cats, ...splits, ...holds, ...started].filter(it => it.chatId === chatId).length;
 
   const settingsCache = new Map();
   const categoriesFor = async (email) => {
@@ -142,6 +150,17 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
           kbAmountPending(b.id)
         );
         nudged += 1;
+      } else if (u.kind === 'resume') {
+        const b = u.blob;
+        await sendMessage(
+          u.chatId,
+          tgSplitResumeNudge({
+            vendor: b.vendor, amount: b.amount ?? b.totalAmount, parkedHours: Math.floor(u.age / HOUR),
+            left: (b.items || []).length - (b.currentIndex || 0), partlySaved: Object.keys(b.logged || {}).length > 0,
+          }),
+          kbSplitResume(b.id)
+        );
+        splitNudged += 1;
       } else {
         await sendMessage(u.chatId, tgSplitNudge(u.items), kbSplitPending(u.items));
         splitNudged += 1;

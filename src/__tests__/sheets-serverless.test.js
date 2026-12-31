@@ -5,6 +5,9 @@ vi.stubEnv('GOOGLE_CLIENT_SECRET', 'test-secret');
 vi.stubEnv('GOOGLE_DRIVE_REFRESH_TOKEN', 'test-refresh-token');
 vi.stubEnv('VITE_TEMPLATE_SHEET_ID', 'template-sheet-id');
 
+// The real lock would reach for Firestore; sheet-lock.test.js covers it.
+vi.mock('../../functions/lib/_sheet-lock.mjs', () => ({ withTabLock: (_sheetId, _tab, fn) => fn() }));
+
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
@@ -185,6 +188,7 @@ describe('appendExpense', () => {
   });
 
   it('throws on unknown category', async () => {
+    mockTokenThenApi(jsonResponse({ error: { message: "Unable to parse range: 'FakeCategory'!A:H" } }, 400));
     await expect(appendExpense({
       category: 'FakeCategory',
       vendor: 'Store',
@@ -211,6 +215,20 @@ describe('appendExpense', () => {
     });
 
     expect(result.row[2]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it('dates an undated charge by the local day, in the same month it is filed under', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-01T03:00:00Z'));   // still 31 December, 7 PM Pacific
+    try {
+      for (const monthName of ['December 2026', undefined]) {
+        mockTokenThenApi(colAHeader, jsonResponse({ updatedRows: 1 }), jsonResponse({}));
+        const { row } = await appendExpense({ category: 'Grocery', vendor: 'Store', amount: 5, sheetId: 'sheet-id', monthName });
+        expect(row.slice(0, 3)).toEqual([monthName ? 'December' : 'Dec', 2026, '2026-12-31']);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stores bookingMethod at col H (index 7) when provided (Travel = 8-col row)', async () => {

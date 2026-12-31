@@ -123,7 +123,7 @@ export const ERROR_CODES = {
     title: 'No sheet found for month',
     severity: 'fatal',
     cause: 'The Months tab has no row for the month a transaction belongs to. Common on the 1st, and for back-dated transactions.',
-    fix: 'Create the month in the dashboard, or via the bot. The wallet webhook returns 422 month_not_found for this.',
+    fix: 'Create the month in the dashboard, or via the bot. Wallet charges for it are held and saved once the month exists (a date more than a month ahead is refused instead).',
   },
   'SHT-003': {
     title: 'Unknown category',
@@ -353,9 +353,9 @@ export const ERROR_CODES = {
   },
 
   'BOT-008': {
-    title: 'Category move left a duplicate',
+    title: 'Move or edit left a duplicate',
     severity: 'fatal',
-    cause: 'A weekly-audit recategorization added the row to its new category but could not remove the old one. The expense is now counted twice.',
+    cause: 'A weekly-audit recategorization or a bot edit saved the new row but could not remove the old one. The expense is now counted twice.',
     fix: 'Delete the old entry in the dashboard. The move deliberately appends before deleting, so a half-failure duplicates rather than destroys.',
   },
 
@@ -418,7 +418,7 @@ export const ERROR_CODES = {
   'WAL-009': {
     title: 'Wallet charge held for retry',
     severity: 'degraded',
-    cause: 'Google Sheets refused to save the charge, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.',
+    cause: 'Google Sheets refused to save the charge, or its month or category tab does not exist yet, so it is held in Firestore (write_pending) and retried after the next wallet charge that saves and at 08:00 daily.',
     fix: 'Nothing to re-enter. If it keeps happening, the usual cause of a 403 is full Google storage on the sheet owner\'s account: one.google.com/storage.',
   },
 

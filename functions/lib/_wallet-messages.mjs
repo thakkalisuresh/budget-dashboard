@@ -57,11 +57,24 @@ export const msgWriteFailed = ({ amount, vendor }) =>
 export const msgHeld = ({ amount, vendor }) =>
   `⏳ Google wouldn't save ${usd(amount)} at ${vendor}. It's held, and I'll add it automatically. No need to re-enter it.`;
 
+export const msgHeldNoSheet = ({ amount, vendor, monthName }) =>
+  `⏳ No sheet for ${monthName} yet, so ${usd(amount)} at ${vendor} is held. Create the month in Fundient and I'll add it automatically.`;
+
+/** What the user can do about a refused save, from the error it gave. */
+const heldFix = (error) => {
+  const month = /No sheet found for month: (.+)/.exec(error || '')?.[1];
+  if (month) return `There's no sheet for ${month} yet. Create the month in Fundient and I'll add what's held at 08:00, or after the next charge.`;
+  const category = /Unknown category: (.+)/.exec(error || '')?.[1];
+  if (category) return `The budget has no usable tab for ${category}. Add that category in Fundient and I'll save it there.`;
+  return null;
+};
+
 const heldLines = (charges) => charges.map(c => `• ${c.vendor} · ${usd(c.amount)} → ${c.category}`).join('\n');
 
 /** Telegram: the first charge of an outage was held. */
-export const tgHeld = ({ amount, vendor }) =>
-  `⏳ Google won't save to your budget right now\n` +
+export const tgHeld = ({ amount, vendor }, error) => heldFix(error)
+  ? `⏳ ${vendor} · ${usd(amount)} is held, not logged yet\n${heldFix(error)}`
+  : `⏳ Google won't save to your budget right now\n` +
   `${vendor} · ${usd(amount)} is held, along with any that follow. I'll add them once saving works again.\n\n` +
   `If this lasts, check whether your Google storage is full: one.google.com/storage`;
 
@@ -70,8 +83,8 @@ export const tgHeldSaved = (charges) =>
 
 /** Daily reminder while Google still refuses. */
 export const tgHeldStuck = (charges, error) =>
-  `⏳ Google still won't save ${charges.length === 1 ? 'this charge' : `these ${charges.length} charges`}\n${heldLines(charges)}\n\n` +
-  `${error}\nI'll keep trying. Check whether your Google storage is full: one.google.com/storage`;
+  `⏳ ${charges.length === 1 ? 'This charge is' : `These ${charges.length} charges are`} still held, not logged yet\n${heldLines(charges)}\n\n` +
+  (heldFix(error) || `${error}\nI'll keep trying. Check whether your Google storage is full: one.google.com/storage`);
 
 /** A foreign charge whose rate could not be looked up: nothing was written. */
 export const msgConvertFailed = ({ original, currency }) =>
@@ -124,6 +137,13 @@ export const tgSplitNudge = (items) => {
     items.map(i => `• ${i.vendor} · ${usd(i.amount)} · parked ${i.parkedHours}h`).join('\n') +
     `\nUpload a receipt to split one, or tap SKIP to log as one expense. SKIP logs the first listed; tap again for the next.`;
 };
+
+/** Daily nudge for a split that was started and left (buttons: Continue / Don't log). */
+export const tgSplitResumeNudge = ({ vendor, amount, parkedHours, left, partlySaved }) =>
+  `⏰ Unfinished receipt split\n${vendor} · ${usd(amount)} · waiting ${parkedHours}h\n` +
+  (partlySaved ? 'Part of it is saved; this much is not. Tap Continue to try again.'
+    : left > 0 ? `${left} item${left === 1 ? '' : 's'} still need${left === 1 ? 's' : ''} a category. Nothing is logged yet.`
+      : 'It only needs your YES. Nothing is logged yet.');
 
 /**
  * A $0 tap: a pre-authorization hold (gas pump, EV charger) whose real amount

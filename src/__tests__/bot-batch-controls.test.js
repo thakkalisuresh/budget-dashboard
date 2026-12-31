@@ -119,7 +119,7 @@ describe('SKIP on a batch', () => {
     expect(msg.text).toContain('1/5 skipped');
     expect(msg.text).toContain('Vendor 1');
     expect(msg.text).toContain('Vendor 2');       // the next prompt follows
-    expect(flatButtons(msg.keyboard)).toContain('SKIP');
+    expect(flatButtons(msg.keyboard)).toContain('SKIP:base_001');
   });
 
   it('picks the lowest-sorting key regardless of list order', async () => {
@@ -262,10 +262,10 @@ describe('Edit is offered on a single receipt', () => {
     await handleTextReply(ctx, 'category: Travel');
 
     const buttons = flatButtons(ctx.sent[0].keyboard);
-    expect(buttons).toContain('edit:menu');
-    expect(buttons).toContain('YES');
+    expect(buttons).toContain('edit:menu:solo');
+    expect(buttons).toContain('YES:solo');
     // A single receipt has no queue to skip within.
-    expect(buttons).not.toContain('SKIP');
+    expect(buttons.some(b => b.startsWith('SKIP'))).toBe(false);
   });
 
   it('keeps SKIP on the keyboard after editing a batch item', async () => {
@@ -277,8 +277,8 @@ describe('Edit is offered on a single receipt', () => {
     await handleTextReply(ctx, 'category: Travel');
 
     const buttons = flatButtons(ctx.sent[0].keyboard);
-    expect(buttons).toContain('SKIP');
-    expect(buttons).toContain('edit:menu');
+    expect(buttons).toContain('SKIP:base_000');
+    expect(buttons).toContain('edit:menu:base_000');
     expect(buttons).toContain('CANCEL ALL');
   });
 });

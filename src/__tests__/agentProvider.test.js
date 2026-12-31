@@ -6,6 +6,8 @@
 // is only allowed when Groq did nothing.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+vi.mock('../../functions/lib/firestore.mjs', () => ({ getDb: () => ({}) }));
+
 vi.stubEnv('GROQ_API_KEY', 'gsk-test');
 vi.stubEnv('ANTHROPIC_API_KEY', 'sk-test');
 
