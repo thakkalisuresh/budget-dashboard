@@ -12,8 +12,10 @@ import { CategoryPickerSheet } from './CategoryPickerSheet.jsx';
 import { userMessage } from './errorCodes.js';
 import { readMemoryCache, loadCachedLedger, storeLedger } from './ledgerCache.js';
 import { txNoteKey } from './transactionNotes.js';
+import { findTxNoteKey } from './findTxNoteKey.js';
 import { rowMatchesQuery } from './ledgerSearch.js';
 import { relearnMovedSplit } from './sheetItemMemory.js';
+import { namesForSameTab } from './sheetHelpers.js';
 import { WRITE_ACTIONS, METHOD_LABELS } from './historyActions.js';
 
 const METHOD_STYLE = {
@@ -65,6 +67,7 @@ async function buildLedger(sheetId, accessToken, monthName = '') {
 
   const transactions = [];
   for (const { cat, rows } of categoryRows) {
+    const catNames = namesForSameTab(cat).map(n => n.toLowerCase());
     for (const row of rows) {
       row.amounts.forEach((amt, amtIdx) => {
         if (amt <= 0) return;
@@ -76,7 +79,7 @@ async function buildLedger(sheetId, accessToken, monthName = '') {
           ?? addEvents.find(h => {
               const amtMatch  = Math.abs(Number(h.amount) - amt) < 0.05;
               const nameMatch = fuzzyNamesMatch(h.vendor || '', row.description || '');
-              const catMatch  = (h.category || '').toLowerCase() === cat.toLowerCase();
+              const catMatch  = catNames.includes((h.category || '').toLowerCase());
               return amtMatch && nameMatch && catMatch;
             });
         transactions.push({
@@ -114,7 +117,7 @@ async function buildLedger(sheetId, accessToken, monthName = '') {
 const LedgerRow = React.memo(function LedgerRow({
   t, index, sheetId, transactionNotes, currencySymbol, style, animate = false, onMove, onOpen,
 }) {
-  const noteKey = txNoteKey(sheetId, t.category, t.vendor, t.amount);
+  const noteKey = findTxNoteKey(transactionNotes, sheetId, t.category, t.vendor, t.amount);
   const noteData = transactionNotes[noteKey];
   return (
     <div
@@ -296,7 +299,7 @@ export function LedgerTab({ sheetId, accessToken, currencySymbol = '$', monthNam
         // total — so searching "102.54" found nothing. Match the receiptTotal
         // stamped on the row's note too (same partial-substring rule as amount),
         // which surfaces every row of that split at once.
-        const note = transactionNotes[txNoteKey(sheetId, t.category, t.vendor, t.amount)];
+        const note = transactionNotes[findTxNoteKey(transactionNotes, sheetId, t.category, t.vendor, t.amount)];
         const rt = note && typeof note.receiptTotal === 'number' ? note.receiptTotal : null;
         return rowMatchesQuery(t, searchQuery, rt);
       }
@@ -337,7 +340,7 @@ export function LedgerTab({ sheetId, accessToken, currencySymbol = '$', monthNam
       // Split-derived transactions carry a splitId in their note: re-teach the
       // line items behind them, and move the note across so a second move is
       // still traceable. Best-effort — the sheet write already succeeded.
-      const oldKey = txNoteKey(sheetId, t.category, t.vendor, t.amount);
+      const oldKey = findTxNoteKey(transactionNotes, sheetId, t.category, t.vendor, t.amount);
       const noteData = transactionNotes[oldKey];
       if (noteData?.splitId) {
         relearnMovedSplit({

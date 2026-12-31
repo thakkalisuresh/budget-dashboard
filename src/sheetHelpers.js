@@ -46,6 +46,13 @@ export function getTabCategories() {
     .map(([name]) => name);
 }
 
+/** Every name for the tab `category` is on, including old misspellings. */
+export function namesForSameTab(category) {
+  const map = getEffectiveSheetMap();
+  if (!map[category]) return [category];
+  return Object.keys(map).filter(name => map[name].sheet === map[category].sheet);
+}
+
 export function safeText(value) {
   if (typeof value !== 'string' || value.length === 0) return value;
   const trimmed = value.trim();
