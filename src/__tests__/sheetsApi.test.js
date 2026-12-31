@@ -201,7 +201,7 @@ describe('normalizeStatementDate', () => {
   });
 
   it('returns null for unrecognized formats', () => {
-    expect(normalizeStatementDate('May 23, 2026')).toBe(null);
+    expect(normalizeStatementDate('23 of May')).toBe(null);
     expect(normalizeStatementDate('garbage')).toBe(null);
   });
 });

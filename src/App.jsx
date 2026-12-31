@@ -966,6 +966,7 @@ function Dashboard({ auth }) {
 
       {showReconcile && (
         <Suspense fallback={null}><ReconcileDialog
+          months={months}
           monthName={selectedMonth?.name}
           sheetId={selectedSheetId}
           accessToken={user.accessToken}

@@ -11,7 +11,7 @@
  *   'cross_month'   — transaction date falls outside selected month, user decides
  */
 
-import { fetchAllLoggedTransactions, getAllCategoryNames, fuzzyNamesMatch } from './sheetsApi.js';
+import { fetchAllLoggedTransactions, getAllCategoryNames, fuzzyNamesMatch, normalizeStatementDate } from './sheetsApi.js';
 import { applySmartRules } from './smartRules.js';
 
 // ── Category guesser ──────────────────────────────────────────────────────────
@@ -81,8 +81,33 @@ function detectNetZeroPairs(annotated) {
 
 // ── Main deduplication ────────────────────────────────────────────────────────
 
-export function reconcileFingerprint(vendor, amount) {
-  return `${(vendor || '').toLowerCase().trim()}_${Number(amount).toFixed(2)}`;
+/**
+ * Identity of one statement line, saved once it has been imported so a re-upload
+ * skips it. The date and type matter: without them a monthly subscription looked
+ * already imported forever, and a refund looked like its own purchase. Null for
+ * an undated line, which can't be told apart from its repeats.
+ */
+export function reconcileFingerprint({ vendor, amount, date, type }) {
+  if (!date) return null;
+  return `${(vendor || '').toLowerCase().trim()}_${Number(amount).toFixed(2)}_${date}_${type}`;
+}
+
+/**
+ * Find the purchase a refund cancels and drop it from its row. Matches on the
+ * amount as well as the vendor, because a vendor usually has several rows.
+ */
+export function removeCredited(rows, vendor, amount) {
+  for (const row of rows) {
+    if (!fuzzyNamesMatch(row.description, vendor)) continue;
+    const idx = row.amounts.findIndex(a => Math.abs(a - amount) < 0.05);
+    if (idx < 0) continue;
+    return {
+      row,
+      amounts: row.amounts.filter((_, i) => i !== idx),
+      uuids:   (row.uuids || []).filter((_, i) => i !== idx),
+    };
+  }
+  return null;
 }
 
 export async function runDeduplication(transactions, sheetId, accessToken, monthName, smartRules = [], reconciledFingerprints = []) {
@@ -93,9 +118,12 @@ export async function runDeduplication(transactions, sheetId, accessToken, month
   // Track which logged entries have been matched to avoid double-matching
   const usedLoggedIndices = new Set();
 
-  const annotated = transactions.map(tx => {
+  const annotated = transactions.map(raw => {
+    // PDF parsers return dates as printed (often MM/DD with no year).
+    const tx = { ...raw, date: normalizeStatementDate(raw.date, monthName) };
+
     // 0. Previously reconciled — skip immediately
-    if (reconciledSet.has(reconcileFingerprint(tx.vendor, tx.amount))) {
+    if (reconciledSet.has(reconcileFingerprint(tx))) {
       return { ...tx, status: 'already_logged', matchedCategory: 'reconciled', matchedVendor: tx.vendor };
     }
 

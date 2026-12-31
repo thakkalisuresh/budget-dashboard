@@ -108,12 +108,48 @@ export function formatTxDate(dateStr) {
   } catch { return String(dateStr); }
 }
 
-export function normalizeStatementDate(dateStr) {
-  if (!dateStr) return null;
-  const mdy = String(dateStr).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  if (mdy) return `${mdy[3]}-${mdy[1].padStart(2, '0')}-${mdy[2].padStart(2, '0')}`;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return String(dateStr);
-  return null;
+const _MONTH_ABBR = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+
+/** 'YYYY-MM-DD' for a real calendar date, else null (rejects Feb 30, month 13). */
+function isoIfValid(y, m, d) {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? dt.toISOString().slice(0, 10) : null;
+}
+
+/**
+ * A date as printed on a statement or receipt → 'YYYY-MM-DD', or null if it
+ * can't be read. Slash dates are US order.
+ *
+ * PDF statements often print no year. With `monthName` ("June 2026") the year is
+ * the one that puts the date closest to that month; without it, the most recent
+ * past occurrence.
+ */
+export function normalizeStatementDate(dateStr, monthName = '') {
+  const s = String(dateStr || '').trim();
+  let y, m, d;
+  let match;
+  if ((match = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) {
+    [, y, m, d] = match;
+  } else if ((match = s.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?$/))) {
+    [, m, d, y] = match;
+  } else if ((match = s.match(/^([a-z]{3,9})\.? (\d{1,2})(?:,? (\d{4}))?$/i))) {
+    m = _MONTH_ABBR.indexOf(match[1].slice(0, 3).toLowerCase()) + 1;
+    [, , d, y] = match;
+  } else {
+    return null;
+  }
+  m = Number(m);
+  d = Number(d);
+  if (y) return isoIfValid(y.length === 2 ? 2000 + Number(y) : Number(y), m, d);
+
+  const [refMonth, refYear] = String(monthName).trim().split(/\s+/);
+  const refIdx = _MONTH_ABBR.indexOf((refMonth || '').slice(0, 3).toLowerCase());
+  if (refIdx >= 0 && Number(refYear)) {
+    const gap = m - 1 - refIdx;
+    return isoIfValid(Number(refYear) + (gap > 6 ? -1 : gap < -6 ? 1 : 0), m, d);
+  }
+  const thisYear = isoIfValid(new Date().getFullYear(), m, d);
+  return thisYear && thisYear <= todayIso() ? thisYear : isoIfValid(new Date().getFullYear() - 1, m, d);
 }
 
 // ─── Schema detection (v1 vs v2) ─────────────────────────────────────────────
