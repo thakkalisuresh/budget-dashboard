@@ -39,7 +39,7 @@ export function CardsTab({ sheetId, accessToken, monthName = '', currencySymbol 
     if (isRefresh) setRefreshing(true); else setLoading(true);
     try {
       // Ensure the Cards Summary Sheet exists (no-op if already present)
-      ensureCardsSummarySheet(sheetId, accessToken).catch(() => {});
+      ensureCardsSummarySheet(sheetId, accessToken, monthName).catch(() => {});
       const spend = await fetchMonthSpend(sheetId, accessToken, monthName, { fresh: isRefresh });
       setEntries(spend.entries);
       setFailed(spend.failed);
