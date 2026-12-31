@@ -79,15 +79,13 @@ export function cardEarnsRewards(card, rates = CARD_REWARDS) {
 }
 
 /**
- * Effective rate table: user-overridden rates from settings if present,
- * otherwise the hardcoded CARD_REWARDS defaults. `cardRewardRates` is set by
+ * Effective rate table: the hardcoded CARD_REWARDS defaults, with any cards the
+ * user customised in settings laid over them. `cardRewardRates` is set by
  * the Settings UI.
  */
 export function getEffectiveRates(settings) {
-  const custom = settings && settings.cardRewardRates;
-  return (custom && typeof custom === 'object' && Object.keys(custom).length > 0)
-    ? custom
-    : CARD_REWARDS;
+  // cardRewardRates holds only the cards the user changed
+  return { ...CARD_REWARDS, ...settings?.cardRewardRates };
 }
 
 function rawRate(card, mcc, bookingMethod = 'portal', rates = CARD_REWARDS) {
