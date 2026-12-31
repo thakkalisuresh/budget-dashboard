@@ -80,6 +80,21 @@ describe('category nudge', () => {
     expect(kb).toEqual(kbCategoryConfirm('a1', ['Grocery', 'Eating Out', 'Misc'], 'Eating Out'));
   });
 
+  it('does not repeat a year the month already has', async () => {
+    cat('y1', { monthName: 'December 2026', txDate: '2026-12-30' });
+    await runParkedNudge(opts);
+    expect(sendMock.mock.calls[0][1]).toContain(' · Dec 2026 · parked');
+  });
+
+  it('offers to add the store when the vendor is the card issuer, and to cancel all when several wait', async () => {
+    cat('n1', { vendor: 'American Express' });
+    cat('n2');
+    await runParkedNudge(opts);
+    const sent = sendMock.mock.calls.find(c => JSON.stringify(c[2]).includes('CATSTORE:n1'));
+    expect(sent[1]).toContain('no store name');
+    expect(sent[2].at(-1)[0]).toEqual({ text: '🗑 Cancel all pending (2)', callback_data: 'CANCEL ALL' });
+  });
+
   it("goes to the blob's own chat (the key), not the primary's", async () => {
     cat('c1', { chat: '999' });
     await runParkedNudge(opts);
@@ -193,7 +208,10 @@ describe('split nudge', () => {
     expect(text).toBe(
       '⏰ Still waiting on a receipt\nCostco · $200.00 · parked 30h\n' +
       'Upload the receipt to split it, or tap SKIP to log it as one Grocery expense.');
-    expect(kb).toEqual([[{ text: '⏭ SKIP (log as one expense)', callback_data: 'SKIP' }]]);
+    expect(kb).toEqual([
+      [{ text: '⏭ SKIP (log as one expense)', callback_data: 'SKIP' }],
+      [{ text: "🚫 Don't log this", callback_data: 'SPLITSKIP:s1' }],
+    ]);
   });
 
   it('does not nudge a split parked < 12h', async () => {

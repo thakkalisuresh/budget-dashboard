@@ -103,6 +103,7 @@ const NON_PURCHASE_KINDS = ['declined', 'statement', 'deposit', 'payment', 'refu
 
 /** Extra prompt rules for callers that must tell purchases from other notifications. */
 const NON_PURCHASE_RULES = `
+- The first line is often the notification title, which names the card or its issuer ("American Express", "Quicksilver Credit Card"). That is NEVER store_name. "American Express / Blue Bottle, Seattle, WA / $12.00" is store_name "Blue Bottle". If no store is named, store_name is null; it is still a purchase.
 - is_purchase: true ONLY if the text reports money that was just spent at a merchant (an approved purchase or charge). false for anything else: a declined or failed purchase, a statement or bill ready, a payment due/reminder, a deposit or incoming transfer, a payment you made toward your own card/loan/autopay confirmation, a refund or credit, a security alert or one-time code, greetings or random text. When a real purchase is described but hard to read, still answer true.
 - non_purchase_kind: when is_purchase is false, one of ${NON_PURCHASE_KINDS.join(', ')} (declined = declined/failed purchase; statement = statement/bill/payment-due notice; deposit = money received; payment = payment or autopay toward an account; refund = refund/credit/reversal; other = anything else). null when is_purchase is true.`;
 

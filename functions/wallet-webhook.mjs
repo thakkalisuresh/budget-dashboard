@@ -11,6 +11,8 @@ import crypto from 'node:crypto';
 import { extractTransactionText, CATEGORIES } from './lib/_extraction.mjs';
 import { resolveCategory } from './lib/_categorize.mjs';
 import { findDuplicates } from './lib/_duplicate-match.mjs';
+import { isCardIssuer, storeFromNotification, UNKNOWN_STORE } from './lib/_store-name.mjs';
+import { countWaiting, kbSplitPending } from './lib/_parked.mjs';
 import { appendExpense, generateUUID, getCurrentMonthSheetId, getUserSettingsByEmail, getRecentExpenses } from './lib/_sheets.mjs';
 import { getDb } from './lib/firestore.mjs';
 import { createBotStore } from './lib/bot-store.mjs';
@@ -263,6 +265,7 @@ export const walletWebhook = onRequest(
     // categorization too, so this costs no extra LLM call.
     let parsed = null;
     let amountFromParsed = false;
+    let storeMissing = false;
     const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     if (rawText) {
       try {
@@ -284,6 +287,14 @@ export const walletWebhook = onRequest(
               message: `ℹ️ Not a purchase (${kind}) — nothing was logged.`,
             });
             return;
+          }
+          // The parser sometimes answers with the notification title (the card
+          // issuer), or with nothing. Read the store line ourselves, else ask.
+          if (!merchant && (parsed.store_name ? isCardIssuer(parsed.store_name, card) : parsed.total_amount > 0)) {
+            const found = storeFromNotification(rawText, card);
+            console.warn(`wallet-webhook: parser gave store ${JSON.stringify(parsed.store_name)}, using ${JSON.stringify(found)} from ${JSON.stringify(rawText.slice(0, 300))}`);
+            storeMissing = !found;
+            parsed = { ...parsed, store_name: found || UNKNOWN_STORE, reward_category: null };
           }
           if (!merchant && parsed.store_name) merchant = parsed.store_name;
           if ((amountRaw === undefined || amountRaw === null || amountRaw === '') &&
@@ -491,15 +502,18 @@ export const walletWebhook = onRequest(
       console.warn('wallet-webhook: vendor history unavailable (non-fatal)', e.message);
     }
 
-    const decision = await resolveCategory({
-      vendor,
-      amount,
-      extractedCategory,
-      categories: allCategories,
-      settings: userSettings,
-      history,
-      enabled: userSettings.llmCategorize !== false,
-    });
+    // Without a store there is nothing to categorize by, so always ask.
+    const decision = storeMissing
+      ? { category: 'Misc', confidence: 0, source: 'store missing', needsConfirm: true }
+      : await resolveCategory({
+        vendor,
+        amount,
+        extractedCategory,
+        categories: allCategories,
+        settings: userSettings,
+        history,
+        enabled: userSettings.llmCategorize !== false,
+      });
     if (decision.category !== category) {
       console.log(`wallet-webhook: category ${category} → ${decision.category} (${decision.source}, conf ${decision.confidence})`);
     }
@@ -606,8 +620,8 @@ export const walletWebhook = onRequest(
           id = crypto.randomUUID().slice(0, 8);
           await sendMessage(
             chatId,
-            tgCategoryPrompt({ vendor, amount, card, monthName, suggested: decision.category, fx }),
-            kbCategoryConfirm(id, allCategories, decision.category)
+            tgCategoryPrompt({ vendor, amount, card, monthName, suggested: decision.category, fx, storeMissing }),
+            kbCategoryConfirm(id, allCategories, decision.category, { storeMissing, waiting: await countWaiting(store, chatId) + 1 })
           );
           sent = true;
         } catch (e) {
@@ -621,6 +635,7 @@ export const walletWebhook = onRequest(
               id, vendor, amount, txDate, monthName, sheetId,
               paymentMethod: card ?? '',
               suggested: decision.category,
+              ...(storeMissing && { notification: rawText.slice(0, 300) }),
               // Originating account + origin tag, so a later nudge / CATFIX can
               // attribute the charge even though the prompt went to the primary.
               email, source,
@@ -658,7 +673,7 @@ export const walletWebhook = onRequest(
             chatId,
             `🧾 ${vendor} charge of $${amount.toFixed(2)}${fxNote(fx)} detected.\n\n` +
             `Upload the receipt photo to split it by category, or tap SKIP to log it as a single ${category} expense.`,
-            [[{ text: '⏭ SKIP (log as one expense)', callback_data: 'SKIP' }]]
+            kbSplitPending([{ id, vendor, amount }])
           );
           sent = true;
         } catch (e) {

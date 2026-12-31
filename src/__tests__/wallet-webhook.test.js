@@ -1949,3 +1949,41 @@ describe('wallet-webhook — holding a charge Google refuses to save', () => {
     expect(heldKeys()).toHaveLength(0);
   });
 });
+
+describe('the store name of a wallet notification', () => {
+  const EMAIL = 'nair.sabarish97@gmail.com';
+  const amex = (text) => call(req({ body: { text, card: 'American Express', email: EMAIL, source: 'ios-notif-amex', sheetId: 'sheet-abc', date: '2026-12-15' } }));
+  const parsed = (over) => ({ ok: true, data: { store_name: 'American Express', total_amount: 23.45, reward_category: 'Misc', is_purchase: true, non_purchase_kind: null, ...over } });
+  const parked = () => [...splitStore.data].filter(([k]) => k.startsWith('category_pending:')).map(([, v]) => v);
+
+  beforeEach(() => {
+    splitStore.data.clear();
+    fakeDb.docs?.clear?.();
+    telegramSend.mockClear(); appendMock.mockReset(); extractMock.mockReset(); recentMock.mockReset();
+    appendMock.mockResolvedValue({ uuid: 'tx_1' });
+    recentMock.mockResolvedValue([]);
+    getSettingsMock.mockResolvedValue({ cards: ['American Express Blue Cash Preferred'] });
+    vi.stubEnv('TELEGRAM_EMAIL_MAP', `${EMAIL}:111`);
+  });
+
+  it('uses the store line when the parser answers with the card issuer', async () => {
+    extractMock.mockResolvedValue(parsed());
+    const res = await amex('American Express\nCorner Market, Portland, OR\n$23.45');
+    expect(res.json).toMatchObject({ ok: true, vendor: 'Corner Market', amount: 23.45 });
+  });
+
+  it.each([['the issuer', 'American Express', 31.05], ['nothing', null, 31.07]])('asks for the store when the parser answers with %s and there is no store line', async (_n, store_name, amount) => {
+    extractMock.mockResolvedValue(parsed({ store_name, total_amount: amount }));
+    const text = `American Express\n\n$${amount}`;
+    const res = await amex(text);
+    expect(res.json).toMatchObject({ ok: true, pendingCategory: true, vendor: 'Unknown store' });
+    expect(appendMock).not.toHaveBeenCalled();
+    expect(telegramSend.mock.calls.at(-1)[1]).toMatch(/^🤔 Store name missing\nUnknown store · \$31\.\d\d · /);
+    expect(parked()).toEqual([expect.objectContaining({ vendor: 'Unknown store', amount, notification: text })]);
+  });
+
+  it('still rejects a notification with no store and no amount', async () => {
+    extractMock.mockResolvedValue(parsed({ store_name: null, total_amount: null }));
+    expect((await amex('American Express')).status).toBe(400);
+  });
+});

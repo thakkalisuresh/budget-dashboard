@@ -187,7 +187,9 @@ describe("don't log / cancel", () => {
     hold('eeee5555');
     const ctx = makeCtx();
     await handleTextReply(ctx, 'CANCEL ALL');
+    expect(mockStore.data.has(`amount_pending:${USER}:eeee5555`)).toBe(true); // asks first
+    await handleTextReply(ctx, ctx.sent.at(-1).keyboard[0][0].callback_data);
     expect(mockStore.data.has(`amount_pending:${USER}:eeee5555`)).toBe(false);
-    expect(ctx.sent.at(-1).text).toBe('Cancelled.');
+    expect(ctx.sent.at(-1).text).toBe('Cancelled 1 charge. Nothing was logged.');
   });
 });

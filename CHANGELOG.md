@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] — Wallet store names, duplicates and cancelling
+
+- **The card issuer is no longer used as the store.** When the parser answers "American Express" for an Amex Wallet notification, the webhook reads the store line itself (`_store-name.mjs`). If there is none, the charge waits as "Unknown store" with an **Add store name** button, and the notification text is kept with it and in the function log.
+- **Tapping a category checks the sheet first.** If the charge looks already logged, the bot shows the match and asks before logging it again.
+- **Cancelling one charge or all of them.** "Don't log this" drops one waiting charge. `CANCEL ALL` lists every waiting charge and asks first. Plain `CANCEL` only stops what you are in the middle of; it used to drop every waiting charge, as did the "Done" button after fixing a split.
+- Reminders no longer print the year twice ("Dec 2026 2026").
+
 ## [Unreleased] — Costco price drops
 
 ### New feature: price-drop alerts for Costco receipts

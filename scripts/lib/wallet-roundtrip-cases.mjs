@@ -126,6 +126,24 @@ export function buildCases(cfg, { today = new Date().toISOString().slice(0, 10) 
       },
     },
     {
+      id: 'raw_amex_title', title: 'raw text: Amex Wallet with its title', emailKind: 'test', writes: true,
+      body: base({ text: 'American Express\nCorner Market, Portland, OR\n$23.45', card: 'American Express' }),
+      expect: (res) => {
+        const r = writtenOrParkedWithAmount(res, 23.45);
+        if (r.verdict !== 'FAIL' && !/^corner market/i.test(res.json.vendor || '')) return fail(`vendor "${res.json.vendor}"`);
+        return r;
+      },
+    },
+    {
+      id: 'raw_amex_no_store', title: 'raw text: Amex Wallet without a store', emailKind: 'test', writes: true,
+      body: base({ text: 'American Express\n$23.47', card: 'American Express' }),
+      expect: (res) => {
+        const r = writtenOrParkedWithAmount(res, 23.47);
+        if (r.verdict !== 'FAIL' && res.json.vendor !== 'Unknown store') return fail(`vendor "${res.json.vendor}"`);
+        return r;
+      },
+    },
+    {
       id: 'raw_capone_realdebrid', title: 'raw text: Capital One', emailKind: 'test', writes: true,
       body: base({ text: 'Your purchase for $23.10 at REAL-DEBRID*17886754 was approved.' }),
       expect: (res) => {
