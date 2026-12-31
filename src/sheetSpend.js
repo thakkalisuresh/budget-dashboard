@@ -7,7 +7,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 import { fetchDetailRows, invalidateDetailCache } from './sheetDetail.js';
 import { fetchHistory } from './sheetHistory.js';
-import { getAllCategoryNames, isV2EligibleMonth } from './sheetHelpers.js';
+import { getTabCategories, isV2EligibleMonth } from './sheetHelpers.js';
 
 // Months before June 2026 have no date or card on the row, only in History.
 const LOGGED_SPEND = new Set(['Added', 'Receipt Scan', 'Import', 'Updated', 'WhatsApp Receipt', 'Telegram Receipt']);
@@ -25,7 +25,7 @@ export async function fetchMonthSpend(sheetId, accessToken, monthName = '', { fr
 
   if (fresh) invalidateDetailCache(sheetId);
   const failed = [];
-  const perCategory = await Promise.all(getAllCategoryNames().map(async (category) => {
+  const perCategory = await Promise.all(getTabCategories().map(async (category) => {
     try {
       const rows = await fetchDetailRows(category, accessToken, sheetId, monthName);
       return rows.flatMap(row => row.amounts.filter(a => a > 0).map((amount, i) => ({

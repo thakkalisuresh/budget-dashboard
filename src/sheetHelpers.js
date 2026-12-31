@@ -34,6 +34,18 @@ export function getAllCategoryNames() {
   return Object.keys(getEffectiveSheetMap());
 }
 
+/**
+ * One category name per tab, for anything that reads every tab. The map also
+ * holds old misspellings of a tab's name; reading by those too would count its
+ * rows twice.
+ */
+export function getTabCategories() {
+  const seen = new Set();
+  return Object.entries(getEffectiveSheetMap())
+    .filter(([, { sheet }]) => !seen.has(sheet) && seen.add(sheet))
+    .map(([name]) => name);
+}
+
 export function safeText(value) {
   if (typeof value !== 'string' || value.length === 0) return value;
   const trimmed = value.trim();

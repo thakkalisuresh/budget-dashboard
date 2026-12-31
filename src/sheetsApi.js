@@ -7,6 +7,7 @@ export {
   CATEGORIES,
   getEffectiveSheetMap,
   getAllCategoryNames,
+  getTabCategories,
   safeText,
   escapeSheetRef,
   escapeFormulaString,

@@ -9,7 +9,7 @@
 // Still request-heavy though — N months x ~16 categories. Concurrency is bounded
 // and progress is reported so the UI can show it rather than appearing hung.
 // ════════════════════════════════════════════════════════════════════════════
-import { getAllCategoryNames, fetchDetailRows } from './sheetsApi.js';
+import { getTabCategories, fetchDetailRows } from './sheetsApi.js';
 
 /** Months scanned by default. Enough to see a quarterly pattern twice. */
 export const DEFAULT_SCAN_MONTHS = 6;
@@ -36,7 +36,7 @@ async function mapWithLimit(items, limit, fn) {
  * missing tab shouldn't abort a six-month scan.
  */
 export async function scanMonth(month, accessToken) {
-  const categories = getAllCategoryNames();
+  const categories = getTabCategories();
   const perCategory = await mapWithLimit(categories, CONCURRENCY, async (cat) => {
     try {
       const rows = await fetchDetailRows(cat, accessToken, month.sheetId, month.name);

@@ -11,7 +11,7 @@
  *   'cross_month'   — transaction date falls outside selected month, user decides
  */
 
-import { fetchAllLoggedTransactions, getAllCategoryNames, fuzzyNamesMatch, normalizeStatementDate } from './sheetsApi.js';
+import { fetchAllLoggedTransactions, getTabCategories, fuzzyNamesMatch, normalizeStatementDate } from './sheetsApi.js';
 import { applySmartRules } from './smartRules.js';
 
 // ── Category guesser ──────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ export function removeCredited(rows, vendor, amount) {
 
 export async function runDeduplication(transactions, sheetId, accessToken, monthName, smartRules = [], reconciledFingerprints = []) {
   const reconciledSet = new Set(reconciledFingerprints);
-  const categories = getAllCategoryNames();
+  const categories = getTabCategories();
   const logged = await fetchAllLoggedTransactions(categories, accessToken, sheetId);
 
   // Track which logged entries have been matched to avoid double-matching
