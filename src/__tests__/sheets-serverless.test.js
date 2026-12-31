@@ -185,6 +185,7 @@ describe('appendExpense', () => {
   });
 
   it('throws on unknown category', async () => {
+    mockTokenThenApi(jsonResponse({ error: { message: "Unable to parse range: 'FakeCategory'!A:H" } }, 400));
     await expect(appendExpense({
       category: 'FakeCategory',
       vendor: 'Store',

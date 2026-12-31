@@ -23,7 +23,7 @@ import {
   msgWritten, msgWrittenDuplicate, msgNeedsCategory, msgSplitParked, msgUnreadable,
   msgNoSheet, msgWriteFailed, msgVendorDisabled, msgUnauthorized, tgCategoryPrompt,
   msgDuplicateSkipped, tgDuplicateNote, msgConvertFailed, tgConvertFailed, fxNote,
-  msgAmountPending, tgAmountPrompt, msgHeld,
+  msgAmountPending, tgAmountPrompt, msgHeld, msgHeldNoSheet,
 } from './lib/_wallet-messages.mjs';
 import { matchesSplitVendor } from './lib/_item-categorizer.mjs';
 import { isFuelVendor } from './lib/_categorize.mjs';
@@ -69,6 +69,38 @@ function detectCurrency(amountRaw) {
   if (typeof amountRaw !== 'string' || !/\d/.test(amountRaw)) return null;
   for (const [sym, code] of Object.entries(CURRENCY_SYMBOLS)) if (amountRaw.includes(sym)) return code;
   return /(?<![A-Za-z])([A-Z]{3})(?![A-Za-z])/.exec(amountRaw)?.[1] ?? null;
+}
+
+/**
+ * A structured amount as a number. Dollars group with commas ("$1,234.56"); a
+ * euro amount may use a decimal comma ("€16,00", "€1.234,56"). With both signs
+ * the last one is the decimal point; a lone comma is one only before 1-2 digits,
+ * and a euro dot before exactly three digits groups ("€1.234").
+ */
+function parseAmount(raw) {
+  let s = String(raw ?? '').replace(/[^\d.,-]/g, '');
+  if (/€|EUR/i.test(raw) && /^-?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+  const decimalComma = s.includes('.')
+    ? s.lastIndexOf(',') > s.lastIndexOf('.')
+    : /^-?\d+,\d{1,2}$/.test(s);
+  s = decimalComma ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  return Math.round(parseFloat(s) * 100) / 100;
+}
+
+/**
+ * Whether a month with no sheet is worth waiting for. A date further ahead than
+ * next month is a misread (or the live test script's), and would be held forever.
+ */
+const monthMayComeSoon = (txDate) => !(Date.parse(txDate) > Date.now() + 31 * 24 * 60 * 60 * 1000);
+
+/**
+ * Send a question the user must answer. sendMessage doesn't throw when Telegram
+ * refuses, and parking a charge nobody was asked about hides it, so throw here
+ * and let the caller fall back.
+ */
+async function sendPrompt(...args) {
+  const sent = await sendMessage(...args);
+  if (sent?.ok === false) throw new Error(`Telegram refused the message (HTTP ${sent.status ?? '?'})`);
 }
 
 // Same exact-cents charge from the same email inside this window is one purchase.
@@ -148,7 +180,7 @@ async function parkZeroHold({ res, email, source, vendor, card, txDate, monthNam
   // 8 chars: the id is reused for the CATFIX callback once the amount is known.
   const id = crypto.randomUUID().slice(0, 8);
   try {
-    await sendMessage(chatId, tgAmountPrompt({ vendor, card, monthName, fuel }), kbAmountPending(id));
+    await sendPrompt(chatId, tgAmountPrompt({ vendor, card, monthName, fuel }), kbAmountPending(id));
   } catch (e) {
     await reportError('TG-001', e, { flow: 'amount-prompt', vendor });
     await lost('prompt send failed', e);
@@ -191,7 +223,7 @@ async function notifyDuplicateSkipped({ store, email, source, vendor, amount, ca
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + DUP_BLOB_TTL_MS).toISOString(),
     }, { ttlMs: DUP_BLOB_TTL_MS + 60 * 60 * 1000 });
-    await sendMessage(
+    await sendPrompt(
       chatId,
       tgDuplicateNote({ vendor, amount, card, monthName, priorVendor, ageSec, fx, by }),
       [[{ text: '➕ Log it anyway', callback_data: `DUPLOG:${id}` }]]
@@ -315,10 +347,10 @@ export const walletWebhook = onRequest(
 
     if (!txDate) txDate = localToday();
     // Amount may arrive with a currency symbol/grouping (e.g. "$1,234.56" from the iOS
-    // Transaction trigger). Strip everything except digits, dot and minus before parsing.
+    // Transaction trigger).
     // Rounded once, here, so the sheet write, message, Telegram text, dedup and
     // push all agree (the old Shortcut sends float noise like 17.579999999999998).
-    let amount = Math.round(parseFloat(String(amountRaw ?? '').replace(/[^\d.-]/g, '')) * 100) / 100;
+    let amount = parseAmount(amountRaw);
 
     // A rejected request is a charge that never got logged, so it belongs in the
     // digest exactly like WAL-002 below. These three sites returned a bare 400
@@ -406,13 +438,13 @@ export const walletWebhook = onRequest(
       try {
         sheetId = await getCurrentMonthSheetId(monthName);
       } catch (e) {
-        if (e.message?.includes('No sheet found for month')) {
+        if (/No sheet found for month/.test(e.message || '') && !monthMayComeSoon(txDate)) {
           res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
           return;
         }
-        // Google refused the lookup, so the month may well exist. Carry on without
-        // an id: appendExpense looks it up again, and a refusal there is held.
-        console.warn('wallet-webhook: month lookup refused, will retry at the write', e.message);
+        // The month has no sheet yet, or Google refused the lookup. Carry on without
+        // an id: appendExpense looks it up again, and a failure there is held.
+        console.warn('wallet-webhook: month lookup failed, will retry at the write', e.message);
         sheetId = null;
       }
     }
@@ -618,7 +650,7 @@ export const walletWebhook = onRequest(
           // Short id: callback_data must stay under Telegram's 64-byte limit
           // once the category name is appended.
           id = crypto.randomUUID().slice(0, 8);
-          await sendMessage(
+          await sendPrompt(
             chatId,
             tgCategoryPrompt({ vendor, amount, card, monthName, suggested: decision.category, fx, storeMissing }),
             kbCategoryConfirm(id, allCategories, decision.category, { storeMissing, waiting: await countWaiting(store, chatId) + 1 })
@@ -669,7 +701,7 @@ export const walletWebhook = onRequest(
         try {
           store = createBotStore(getDb());
           id = crypto.randomUUID();
-          await sendMessage(
+          await sendPrompt(
             chatId,
             `🧾 ${vendor} charge of $${amount.toFixed(2)}${fxNote(fx)} detected.\n\n` +
             `Upload the receipt photo to split it by category, or tap SKIP to log it as a single ${category} expense.`,
@@ -752,25 +784,27 @@ export const walletWebhook = onRequest(
     try {
       await appendExpense(charge);
     } catch (e) {
-      // Hold it for a retry, unless no retry could ever succeed.
-      if (!/No sheet found for month|Unknown category/.test(e.message || '')) {
-        let held = false;
-        try {
-          await holdWrite(createBotStore(getDb()), charge, { chatId: await resolvePromptChatId(email) });
-          held = true;
-        } catch (holdError) {
-          console.error('wallet-webhook: could not hold the charge', holdError?.message);
-        }
-        if (held) {
-          await settle(); // it will be logged, so a second source must not add it again
-          await reportError('WAL-009', e, { vendor, amount, category, monthName, source });
-          res.status(200).json({ ok: true, held: true, vendor, amount, message: msgHeld({ amount, vendor }) });
-          return;
-        }
+      // Hold it for a retry: a missing month or category tab may be created later.
+      const noSheet = /No sheet found for month/.test(e.message || '');
+      let held = false;
+      if (!noSheet || monthMayComeSoon(txDate)) try {
+        await holdWrite(createBotStore(getDb()), charge, { chatId: await resolvePromptChatId(email), reason: e.message });
+        held = true;
+      } catch (holdError) {
+        console.error('wallet-webhook: could not hold the charge', holdError?.message);
+      }
+      if (held) {
+        await settle(); // it will be logged, so a second source must not add it again
+        await reportError('WAL-009', e, { vendor, amount, category, monthName, source });
+        res.status(200).json({
+          ok: true, held: true, vendor, amount,
+          message: noSheet ? msgHeldNoSheet({ amount, vendor, monthName }) : msgHeld({ amount, vendor }),
+        });
+        return;
       }
       // Nothing was written: free the claim so a retry / second source can log.
       await release();
-      if (e.message?.includes('No sheet found for month')) {
+      if (noSheet) {
         res.status(422).json({ ok: false, code: 'SHT-002', error: 'month_not_found', monthName, message: msgNoSheet(monthName) });
         return;
       }
