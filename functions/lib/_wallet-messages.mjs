@@ -86,11 +86,13 @@ export const msgVendorDisabled = (vendor) =>
 export const msgUnauthorized = () =>
   '❌ Fundient rejected the automation key — nothing was logged.';
 
+const STORE_MISSING_ASK = 'The notification had no store name. Add it, or tap a category to log it as is:';
+
 /** Telegram text for the category-confirm prompt. */
-export const tgCategoryPrompt = ({ vendor, amount, card, monthName, suggested, fx }) =>
-  `🤔 Categorize this charge\n` +
+export const tgCategoryPrompt = ({ vendor, amount, card, monthName, suggested, fx, storeMissing }) =>
+  `🤔 ${storeMissing ? 'Store name missing' : 'Categorize this charge'}\n` +
   `${vendor} · ${usd(amount)}${fxNote(fx)}${card ? ` · ${card}` : ''} · ${shortMonth(monthName)}\n` +
-  `Best guess: ${suggested}. Tap the right one:`;
+  (storeMissing ? STORE_MISSING_ASK : `Best guess: ${suggested}. Tap the right one:`);
 
 /** Telegram text for the "skipped a likely duplicate" note (button: Log it anyway). */
 export const tgDuplicateNote = ({ vendor, amount, card, monthName, priorVendor, ageSec, fx, by }) =>
@@ -102,10 +104,10 @@ export const tgDuplicateNote = ({ vendor, amount, card, monthName, priorVendor, 
     : `Same amount arrived from the same phone within 2 minutes. If it was a separate purchase, tap:`);
 
 /** Daily nudge for a parked category charge (buttons: kbCategoryConfirm, same as the original prompt). */
-export const tgCategoryNudge = ({ vendor, amount, card, monthName, txDate, suggested, parkedHours, fromEmail }) =>
+export const tgCategoryNudge = ({ vendor, amount, card, monthName, txDate, suggested, parkedHours, fromEmail, storeMissing }) =>
   `⏰ Still waiting on a category\n` +
-  `${vendor} · ${usd(amount)}${card ? ` · ${card}` : ''} · ${shortMonth(monthName)}${/^\d{4}-/.test(txDate || '') ? ` ${txDate.slice(0, 4)}` : ''} · parked ${parkedHours}h\n` +
-  `Best guess: ${suggested}. Tap the right one:` +
+  `${vendor} · ${usd(amount)}${card ? ` · ${card}` : ''} · ${shortMonth(monthName)}${!/\d{4}/.test(monthName || '') && /^\d{4}-/.test(txDate || '') ? ` ${txDate.slice(0, 4)}` : ''} · parked ${parkedHours}h\n` +
+  (storeMissing ? STORE_MISSING_ASK : `Best guess: ${suggested}. Tap the right one:`) +
   (fromEmail ? `\nFrom ${fromEmail}` : '');
 
 /**

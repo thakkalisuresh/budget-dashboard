@@ -1003,10 +1003,10 @@ describe('telegram webhook — CATFIX category pick', () => {
     expect(lastSend()).toMatch(/Couldn't log|retry/i);
   });
 
-  it('CANCEL clears a parked category charge', async () => {
+  it('CANCEL leaves a parked category charge waiting', async () => {
     mockStore.data.set(pendingKey, { ...pending });
     await handler(buildRequest(textMessage('CANCEL')));
-    expect(mockStore.data.has(pendingKey)).toBe(false);
+    expect(mockStore.data.has(pendingKey)).toBe(true);
   });
 });
 

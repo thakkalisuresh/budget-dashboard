@@ -20,6 +20,7 @@ import { appendExpense, getCurrentMonthSheetId, getRecentExpenses, getUserSettin
 import { previousMonthName } from './_time.mjs';
 import { kbCategoryConfirm } from './_telegram.mjs';
 import { tgCategoryPrompt } from './_wallet-messages.mjs';
+import { isStoreMissing } from './_store-name.mjs';
 
 export const AMOUNT_PENDING_PREFIX = 'amount_pending:';
 
@@ -74,21 +75,15 @@ async function historyRows(sheetId, monthName) {
   return [...(current || []), ...(previous || [])];
 }
 
-/**
- * Finish a parked hold now that the user has said what it cost.
- *
- * Returns { logged: true, category, uuid } when it was written, or
- * { logged: false, category } when it was handed to the category prompt. The
- * amount_pending blob is deleted only once one of those has happened, so a
- * failure leaves the charge waiting and the user can reply again.
- */
-export async function completeAmountPending({ store, chatId, key, blob, amount, send }) {
+/** Category for a parked charge, plus the categories its owner can pick from. */
+export async function decideParkedCategory(blob, amount) {
   let settings = {};
   try { settings = (await getUserSettingsByEmail(blob.email)) || {}; }
   catch (e) { console.warn('amount-pending: settings lookup failed', e?.message); }
   const categories = [...CATEGORIES, ...(settings.customCategories || [])];
+  // Without a store there is nothing to categorize by, so always ask.
+  if (isStoreMissing(blob)) return { decision: { category: 'Misc', needsConfirm: true }, categories };
   const history = await historyRows(blob.sheetId, blob.monthName).catch(() => []);
-
   const decision = await resolveCategory({
     vendor: blob.vendor,
     amount,
@@ -98,6 +93,19 @@ export async function completeAmountPending({ store, chatId, key, blob, amount, 
     history,
     enabled: settings.llmCategorize !== false,
   });
+  return { decision, categories };
+}
+
+/**
+ * Finish a parked hold now that the user has said what it cost.
+ *
+ * Returns { logged: true, category, uuid } when it was written, or
+ * { logged: false, category } when it was handed to the category prompt. The
+ * amount_pending blob is deleted only once one of those has happened, so a
+ * failure leaves the charge waiting and the user can reply again.
+ */
+export async function completeAmountPending({ store, chatId, key, blob, amount, send }) {
+  const { decision, categories } = await decideParkedCategory(blob, amount);
 
   if (decision.needsConfirm) {
     const id = blob.id;
@@ -110,8 +118,8 @@ export async function completeAmountPending({ store, chatId, key, blob, amount, 
     });
     await store.delete(key);
     await send(
-      tgCategoryPrompt({ vendor: blob.vendor, amount, card: blob.paymentMethod, monthName: blob.monthName, suggested: decision.category }),
-      kbCategoryConfirm(id, categories, decision.category),
+      tgCategoryPrompt({ vendor: blob.vendor, amount, card: blob.paymentMethod, monthName: blob.monthName, suggested: decision.category, storeMissing: isStoreMissing(blob) }),
+      kbCategoryConfirm(id, categories, decision.category, { storeMissing: isStoreMissing(blob) }),
     );
     return { logged: false, category: decision.category };
   }

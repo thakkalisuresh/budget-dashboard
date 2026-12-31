@@ -25,7 +25,7 @@ import { looksLikeQuery, answerQuery } from './_query.mjs';
 import { buildRewardsLine, getEffectiveRates } from './_card-rewards.mjs';
 import { resolveCardName } from './_card-resolver.mjs';
 import { resolveCategory, applySmartRules, CONFIDENCE_THRESHOLD } from './_categorize.mjs';
-import { findDuplicates, fuzzyNamesMatch } from './_duplicate-match.mjs';
+import { findDuplicates, fuzzyNamesMatch, isSameTransaction, parseRowDate } from './_duplicate-match.mjs';
 import {
   kbYesCancel, kbYesSkip, kbConfirmDelete, kbSplitCategory, kbCategoryConfirm, kbLogAnywayCancel,
   kbConfirmReceipt, kbLogAnywayReceipt, kbBatchReceipt, kbEditMenu, kbCategoryPicker, kbCardPicker,
@@ -48,7 +48,10 @@ import {
   handleCostcoAddReceipt, isCostcoSubcommand, isCostcoList, handleCostcoCommand, handleCostcoCallback,
 } from './_costco-bot.mjs';
 import { isCostcoPurchase } from './_costco.mjs';
-import { AMOUNT_PENDING_PREFIX, parseReplyAmount, listAmountPending, completeAmountPending } from './_amount-pending.mjs';
+import { AMOUNT_PENDING_PREFIX, parseReplyAmount, listAmountPending, completeAmountPending, decideParkedCategory } from './_amount-pending.mjs';
+import { isStoreMissing } from './_store-name.mjs';
+import { countWaiting, listWaiting } from './_parked.mjs';
+import { tgCategoryPrompt } from './_wallet-messages.mjs';
 
 const DAILY_LIMIT    = 50;
 const UNDO_WINDOW_MS = 10 * 60 * 1000;
@@ -205,12 +208,180 @@ async function skipCurrentBatchItem(ctx) {
   return true;
 }
 
+/* ── Cancelling ── */
+
+const CANCEL_ALL_TTL_MS = 10 * 60 * 1000;
+const CANCEL_ALL_LINES  = 15;
+
+const stillWaiting = (n) => (n
+  ? `\n\n${n} charge${n === 1 ? ' is' : 's are'} still waiting. Tap "Don't log this" under one to drop it, or send CANCEL ALL to drop ${n === 1 ? 'it' : 'them all'}.`
+  : '');
+
+/** Abandon whatever the user is in the middle of. Returns whether there was anything. */
+async function clearInProgress(ctx) {
+  const { store, userId } = ctx;
+  let cancelledAny = false;
+  for (const key of [
+    `salary_pending:${userId}`, `budget_pending:${userId}`,
+    `new_month_wizard:${userId}`, `delete_pending:${userId}`,
+    `awaiting_edit:${userId}`, `awaiting_attach:${userId}`,
+    `awaiting_add:${userId}`, `awaiting_costco:${userId}`,
+    `awaiting_store:${userId}`, MULTI_KEY(userId),
+  ]) {
+    try {
+      const val = await store.get(key, { type: 'json' });
+      if (val) { await store.delete(key); cancelledAny = true; }
+    } catch { /* no pending */ }
+  }
+  for (const prefix of [`confirm:${userId}:`, `transfer_pending:${userId}:`, `split_confirm:${userId}:`]) {
+    const { blobs } = await store.list({ prefix });
+    for (const b of (blobs || [])) {
+      await store.delete(b.key);
+      cancelledAny = true;
+    }
+  }
+  // Bookkeeping, not a pending action — cleared silently so an abandoned
+  // batch's counter can't turn "Nothing to cancel" into "Cancelled."
+  await store.delete(batchSkipKey(userId)).catch(() => {});
+  console.log(`bot-core: cancel by ${userId} (cleaned ${cancelledAny ? 'pending' : 'nothing'})`);
+  return cancelledAny;
+}
+
+/** CANCEL ALL: abandon a batch outright, else list the waiting charges and ask. */
+async function handleCancelAll(ctx) {
+  const { store, userId } = ctx;
+  const { blobs } = await store.list({ prefix: `confirm:${userId}:` });
+  const first = blobs?.length ? await store.get(blobs[0].key, { type: 'json' }) : null;
+  const waiting = await listWaiting(store, userId);
+
+  if (first?.batchTotal || !waiting.length) {
+    const cancelled = await clearInProgress(ctx);
+    return ctx.send((cancelled ? 'Cancelled.' : 'Nothing to cancel.') + stillWaiting(waiting.length));
+  }
+
+  // Remember exactly what was listed, so a charge that arrives before the tap is kept.
+  const id = crypto.randomUUID().slice(0, 8);
+  await store.setJSON(`cancel_all:${userId}:${id}`, {
+    keys: waiting.map(w => w.key),
+    expires: new Date(Date.now() + CANCEL_ALL_TTL_MS).toISOString(),
+  });
+  const n = waiting.length;
+  const lines = waiting.slice(0, CANCEL_ALL_LINES).map(({ blob }) =>
+    `• ${blob.vendor} · ${blob.amount ? `$${Number(blob.amount).toFixed(2)}` : 'no amount yet'}${blob.txDate ? ` · ${blob.txDate}` : ''}`);
+  if (n > CANCEL_ALL_LINES) lines.push(`…and ${n - CANCEL_ALL_LINES} more`);
+  return ctx.send(
+    `🗑 Cancel ${n === 1 ? 'this charge' : `all ${n} charges`}? None will be logged.\n${lines.join('\n')}\n\nAnything you're in the middle of is cancelled too.`,
+    [[
+      { text: n === 1 ? '🗑 Cancel it' : `🗑 Cancel all ${n}`, callback_data: `CANCELALL:${id}` },
+      { text: '↩️ Keep', callback_data: 'CANCELALL:keep' },
+    ]],
+  );
+}
+
+async function handleCancelAllAnswer(ctx, id) {
+  const { store, userId } = ctx;
+  if (id === 'keep') return ctx.send('OK, nothing was cancelled.');
+  const key = `cancel_all:${userId}:${id}`;
+  const state = await store.get(key, { type: 'json' }).catch(() => null);
+  await store.delete(key).catch(() => {});
+  if (!state || new Date(state.expires) <= new Date()) {
+    return ctx.send('That request has expired. Send CANCEL ALL to start again.');
+  }
+  let dropped = 0;
+  for (const k of state.keys) {
+    if (!await store.get(k, { type: 'json' })) continue; // logged or dropped since
+    await store.delete(k);
+    dropped += 1;
+  }
+  await clearInProgress(ctx);
+  return ctx.send(`Cancelled ${dropped} charge${dropped === 1 ? '' : 's'}. Nothing was logged.`);
+}
+
+/** "Don't log this" under one waiting charge. */
+async function dropWaiting(ctx, key) {
+  const { store } = ctx;
+  const blob = await store.get(key, { type: 'json' }).catch(() => null);
+  if (!blob) return ctx.send('That charge is no longer waiting.');
+  await store.delete(key);
+  return ctx.send(`OK, ${blob.vendor} · $${Number(blob.amount).toFixed(2)} won't be logged.`);
+}
+
+/* ── Typing the store name of a charge whose notification had none ── */
+
+const STORE_ASK_TTL_MS = 10 * 60 * 1000;
+
+async function handleStoreAsk(ctx, id) {
+  const { store, userId } = ctx;
+  const blob = await store.get(`category_pending:${userId}:${id}`, { type: 'json' }).catch(() => null);
+  if (!blob) return ctx.send('That charge is no longer waiting.');
+  await store.setJSON(`awaiting_store:${userId}`, { id, expires: new Date(Date.now() + STORE_ASK_TTL_MS).toISOString() });
+  return ctx.send(`Which store was the $${Number(blob.amount).toFixed(2)} charge on ${blob.txDate}? Send its name, or CANCEL.`);
+}
+
+/** Take `text` as the store name if one was asked for. Returns whether it was used. */
+async function answerStoreName(ctx, text, normalized) {
+  const { store, userId } = ctx;
+  const askKey = `awaiting_store:${userId}`;
+  const ask = await store.get(askKey, { type: 'json' }).catch(() => null);
+  if (!ask) return false;
+  // A button tap or a bare amount answers something else.
+  if (['YES', 'SKIP', 'UNDO', 'CONFIRM DELETE'].includes(normalized) || parseReplyAmount(text) != null) return false;
+  await store.delete(askKey);
+  if (new Date(ask.expires) <= new Date()) return false;
+
+  const key = `category_pending:${userId}:${ask.id}`;
+  const blob = await store.get(key, { type: 'json' }).catch(() => null);
+  const vendor = text.replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!blob || !vendor) {
+    await ctx.send('That charge is no longer waiting.');
+    return true;
+  }
+  const named = { ...blob, vendor };
+  const { decision, categories } = await decideParkedCategory(named, blob.amount);
+  await store.setJSON(key, { ...named, suggested: decision.category });
+  await ctx.send(
+    tgCategoryPrompt({ vendor, amount: blob.amount, card: blob.paymentMethod, monthName: blob.monthName, suggested: decision.category }),
+    kbCategoryConfirm(ask.id, categories, decision.category, { waiting: await countWaiting(store, userId) }),
+  );
+  return true;
+}
+
+/**
+ * The logged expense a waiting charge would repeat, or null. A charge with no
+ * store name matches on amount and date alone. Fails open: a sheet that can't
+ * be read must not stop the charge being logged.
+ */
+async function findAlreadyLogged(pending) {
+  try {
+    const sheetId = pending.sheetId || await getCurrentMonthSheetId(pending.monthName);
+    const rows = await getRecentExpenses(sheetId, 100);
+    const anyStore = isStoreMissing(pending);
+    return (rows || []).find(e => isSameTransaction(
+      { vendor: anyStore ? pending.vendor : e.vendor, amount: e.amount, date: e.txDate || e.timestamp },
+      { vendor: pending.vendor, amount: pending.amount, date: pending.txDate },
+    )) || null;
+  } catch (e) {
+    console.warn('bot-core: duplicate check failed (non-fatal)', e?.message);
+    return null;
+  }
+}
+
 /* ══════════════════════════════════════════════════════════════════════════════
    PUBLIC: handleTextReply
    ══════════════════════════════════════════════════════════════════════════════ */
 
 export async function handleTextReply(ctx, text) {
   const { store, userId } = ctx;
+
+  // ── Buttons under a waiting wallet charge ──
+  // Any other button means the user moved on from "what store was it?".
+  if (text.startsWith('CATSTORE:')) return await handleStoreAsk(ctx, text.slice('CATSTORE:'.length));
+  if (/^[A-Za-z]+:\S/.test(text)) await store.delete(`awaiting_store:${userId}`).catch(() => {});
+  if (text.startsWith('CATDUP:')) return await handleCategoryPick(ctx, text);
+  if (text.startsWith('CATSKIP:')) return await dropWaiting(ctx, `category_pending:${userId}:${text.slice('CATSKIP:'.length)}`);
+  if (text.startsWith('SPLITSKIP:')) return await dropWaiting(ctx, `split_pending:${userId}:${text.slice('SPLITSKIP:'.length)}`);
+  if (text.startsWith('CANCELALL:')) return await handleCancelAllAnswer(ctx, text.slice('CANCELALL:'.length));
+  if (text === 'SPLITFIXDONE') return ctx.send('👍 Done.');
 
   // ── R10: inline-keyboard edit callbacks (callback_data arrives here as text) ──
   if (text.startsWith('edit:')) {
@@ -245,6 +416,8 @@ export async function handleTextReply(ctx, text) {
   // CANCEL ALL is excluded alongside CANCEL — both are control words, and
   // swallowing either as a field value would leave the edit state stuck.
   if (normalized !== 'CANCEL' && normalized !== 'CANCEL ALL') {
+    if (await answerStoreName(ctx, text, normalized)) return;
+
     const awaitingEdit = await store.get(`awaiting_edit:${userId}`, { type: 'json' }).catch(() => null);
     if (awaitingEdit) {
       return await applyAwaitingEdit(ctx, text, awaitingEdit);
@@ -291,36 +464,14 @@ export async function handleTextReply(ctx, text) {
     if (await skipCurrentBatchItem(ctx)) return;
   }
 
-  if (normalized === 'CANCEL' || normalized === 'CANCEL ALL') {
-    let cancelledAny = false;
-    for (const key of [
-      `salary_pending:${userId}`, `budget_pending:${userId}`,
-      `new_month_wizard:${userId}`, `delete_pending:${userId}`,
-      `awaiting_edit:${userId}`, `awaiting_attach:${userId}`,
-      `awaiting_add:${userId}`, `awaiting_costco:${userId}`, MULTI_KEY(userId),
-    ]) {
-      try {
-        const val = await store.get(key, { type: 'json' });
-        if (val) { await store.delete(key); cancelledAny = true; }
-      } catch { /* no pending */ }
-    }
-    for (const prefix of [
-      `confirm:${userId}:`, `transfer_pending:${userId}:`,
-      `split_pending:${userId}:`, `split_confirm:${userId}:`,
-      `category_pending:${userId}:`, `${AMOUNT_PENDING_PREFIX}${userId}:`,
-    ]) {
-      const { blobs } = await store.list({ prefix });
-      for (const b of (blobs || [])) {
-        await store.delete(b.key);
-        cancelledAny = true;
-      }
-    }
-    // Bookkeeping, not a pending action — cleared silently so an abandoned
-    // batch's counter can't turn "Nothing to cancel" into "Cancelled."
-    await store.delete(batchSkipKey(userId)).catch(() => {});
-
-    console.log(`bot-core: ${normalized} by ${userId} (cleaned ${cancelledAny ? 'pending' : 'nothing'})`);
-    return ctx.send(cancelledAny ? 'Cancelled.' : 'Nothing to cancel.');
+  // Neither one drops a waiting wallet charge by itself: those are in no sheet,
+  // so CANCEL leaves them alone and CANCEL ALL lists them and asks first.
+  if (normalized === 'CANCEL') {
+    const cancelled = await clearInProgress(ctx);
+    return ctx.send((cancelled ? 'Cancelled.' : 'Nothing to cancel.') + stillWaiting(await countWaiting(store, userId)));
+  }
+  if (normalized === 'CANCEL ALL') {
+    return await handleCancelAll(ctx);
   }
 
   // ── Error code lookup ──
@@ -1347,7 +1498,8 @@ async function askNextSplitItem(ctx, key, state) {
 }
 
 /**
- * Handle a `CATFIX:<pendingId>:<category>` pick.
+ * Handle a `CATFIX:<pendingId>:<category>` pick, or `CATDUP:` for the same pick
+ * after "Log anyway" on the already-logged warning.
  *
  * The wallet webhook parked this charge instead of writing it, because the
  * categorizer wasn't confident. The tap supplies the category and the expense
@@ -1356,14 +1508,34 @@ async function askNextSplitItem(ctx, key, state) {
  */
 async function handleCategoryPick(ctx, text) {
   const { store, userId } = ctx;
-  const m = text.match(/^CATFIX:([^:]+):(.+)$/);
+  const m = text.match(/^(CATFIX|CATDUP):([^:]+):(.+)$/);
   if (!m) return; // malformed — ignore
 
-  const [, pendingId, category] = m;
+  const [, action, pendingId, category] = m;
   const key = `category_pending:${userId}:${pendingId}`;
   const pending = await store.get(key, { type: 'json' }).catch(() => null);
   if (!pending) {
     return ctx.send('That charge is no longer waiting — it may have been logged or cancelled already.');
+  }
+
+  if (action === 'CATFIX') {
+    const prior = await findAlreadyLogged(pending);
+    if (prior) {
+      const when = parseRowDate(prior.txDate || prior.timestamp);
+      return ctx.send(
+        `⚠️ This may already be logged\n` +
+        `Waiting: ${pending.vendor} · $${Number(pending.amount).toFixed(2)}\n` +
+        `In your sheet: ${prior.vendor} · $${Number(prior.amount).toFixed(2)}${when === null ? '' : ` on ${new Date(when).toISOString().slice(0, 10)}`} (${prior.category || 'Misc'})`,
+        [
+          [{ text: `⚠️ Log anyway as ${category}`, callback_data: `CATDUP:${pendingId}:${category}` }],
+          [{ text: "🚫 Don't log this", callback_data: `CATSKIP:${pendingId}` }],
+        ],
+      );
+    }
+    // The check took a moment: a second tap may have logged it meanwhile.
+    if (!await store.get(key, { type: 'json' }).catch(() => pending)) {
+      return ctx.send('That charge is no longer waiting — it may have been logged or cancelled already.');
+    }
   }
 
   try {
@@ -2322,6 +2494,11 @@ function buildGuideMessage() {
     '• SKIP drops just that one, the rest carry on',
     '• CANCEL on a queued item also means skip',
     '• CANCEL ALL abandons the whole queue',
+    '',
+    'CHARGES WAITING ON YOU',
+    '• "Don\'t log this" drops just that charge',
+    '• CANCEL leaves waiting charges alone',
+    '• CANCEL ALL lists them and asks before dropping them',
     '',
     'BUDGET MANAGEMENT',
     '• SET SALARY 5500',
