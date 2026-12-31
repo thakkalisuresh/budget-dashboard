@@ -19,6 +19,8 @@ import { getUserSettingsByEmail } from './_sheets.mjs';
 import { tgCategoryNudge, tgSplitNudge, tgAmountNudge } from './_wallet-messages.mjs';
 import { AMOUNT_PENDING_PREFIX, kbAmountPending } from './_amount-pending.mjs';
 import { isFuelVendor } from './_categorize.mjs';
+import { isStoreMissing } from './_store-name.mjs';
+import { kbSplitPending } from './_parked.mjs';
 
 export const NUDGE_AFTER_MS = 12 * 60 * 60 * 1000;
 export const GIVE_UP_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
@@ -85,12 +87,14 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
       if (age == null) { rows.push(null); continue; }
       if (age >= GIVE_UP_AFTER_MS) { if (!it.blob.giveUpNotedAt) gaveUp.push(it); }
       else if (age >= NUDGE_AFTER_MS) oldestDue = Math.max(oldestDue ?? 0, age);
-      rows.push({ vendor: it.blob.vendor, amount: it.blob.amount, category: it.blob.category || 'Misc', parkedHours: Math.floor(age / HOUR) });
+      rows.push({ id: it.blob.id, vendor: it.blob.vendor, amount: it.blob.amount, category: it.blob.category || 'Misc', parkedHours: Math.floor(age / HOUR) });
     }
     if (oldestDue != null) units.push({ kind: 'split', age: oldestDue, chatId, items: rows.filter(Boolean) });
   }
 
   units.sort((a, b) => b.age - a.age); // oldest first
+
+  const waitingIn = (chatId) => [...cats, ...splits, ...holds].filter(it => it.chatId === chatId).length;
 
   const settingsCache = new Map();
   const categoriesFor = async (email) => {
@@ -122,9 +126,9 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
           u.chatId,
           tgCategoryNudge({
             vendor: b.vendor, amount: b.amount, card: b.paymentMethod, monthName: b.monthName, txDate: b.txDate,
-            suggested: b.suggested, parkedHours: Math.floor(u.age / HOUR), fromEmail: from,
+            suggested: b.suggested, parkedHours: Math.floor(u.age / HOUR), fromEmail: from, storeMissing: isStoreMissing(b),
           }),
-          kbCategoryConfirm(b.id, await categoriesFor(b.email), b.suggested)
+          kbCategoryConfirm(b.id, await categoriesFor(b.email), b.suggested, { storeMissing: isStoreMissing(b), waiting: waitingIn(u.chatId) })
         );
         nudged += 1;
       } else if (u.kind === 'amt') {
@@ -139,7 +143,7 @@ export async function runParkedNudge({ now = new Date(), primaryEmail = '', prim
         );
         nudged += 1;
       } else {
-        await sendMessage(u.chatId, tgSplitNudge(u.items), [[{ text: '⏭ SKIP (log as one expense)', callback_data: 'SKIP' }]]);
+        await sendMessage(u.chatId, tgSplitNudge(u.items), kbSplitPending(u.items));
         splitNudged += 1;
       }
     } catch (e) {

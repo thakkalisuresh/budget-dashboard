@@ -327,9 +327,12 @@ export function kbEnrichMenu(fields = []) {
  * callback_data is `CATFIX:<pendingId>:<category>`; pendingId is a short id
  * (not a UUID) so the whole payload stays inside Telegram's 64-byte limit.
  * The suggested category is pinned first so the common case is one tap.
+ * `storeMissing` adds a button to type the store; `waiting` is how many charges
+ * the chat has waiting, and more than one adds "Cancel all pending".
  */
-export function kbCategoryConfirm(pendingId, categories, suggestion = null) {
+export function kbCategoryConfirm(pendingId, categories, suggestion = null, { storeMissing = false, waiting = 0 } = {}) {
   const rows = [];
+  if (storeMissing) rows.push([{ text: '✏️ Add store name', callback_data: `CATSTORE:${pendingId}` }]);
   if (suggestion && categories.includes(suggestion)) {
     rows.push([{ text: `⭐ ${suggestion}`, callback_data: `CATFIX:${pendingId}:${suggestion}` }]);
   }
@@ -337,7 +340,8 @@ export function kbCategoryConfirm(pendingId, categories, suggestion = null) {
   for (let i = 0; i < rest.length; i += 2) {
     rows.push(rest.slice(i, i + 2).map(c => ({ text: c, callback_data: `CATFIX:${pendingId}:${c}` })));
   }
-  rows.push([{ text: '❌ CANCEL', callback_data: 'CANCEL' }]);
+  rows.push([{ text: "🚫 Don't log this", callback_data: `CATSKIP:${pendingId}` }]);
+  if (waiting > 1) rows.push([{ text: `🗑 Cancel all pending (${waiting})`, callback_data: 'CANCEL ALL' }]);
   return rows;
 }
 
@@ -394,7 +398,7 @@ export function kbSplitFixItems(splitId, items) {
   const rows = items.map(({ label, idx }) => [
     { text: label, callback_data: `SPLITFIXITEM:${splitId}:${idx}` },
   ]);
-  rows.push([{ text: '✅ Done', callback_data: 'CANCEL' }]);
+  rows.push([{ text: '✅ Done', callback_data: 'SPLITFIXDONE' }]);
   return rows;
 }
 
@@ -407,7 +411,7 @@ export function kbSplitFixCategory(splitId, idx, categories) {
     }));
     rows.push(row);
   }
-  rows.push([{ text: '❌ CANCEL', callback_data: 'CANCEL' }]);
+  rows.push([{ text: '❌ CANCEL', callback_data: 'SPLITFIXDONE' }]);
   return rows;
 }
 
