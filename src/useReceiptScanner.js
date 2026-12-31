@@ -1,11 +1,13 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { checkExistingExpense, fuzzyNamesMatch, fetchAllLoggedTransactions, fetchDetailRows, markNonMonthly, normalizeStatementDate, todayIso } from './sheetsApi.js';
+import { checkExistingExpense, fuzzyNamesMatch, fetchAllLoggedTransactions, fetchDetailRows, markNonMonthly, todayIso } from './sheetsApi.js';
 import { addOrUpdateExpense } from './useExpense.js';
 import { applySmartRules, applyCardRules } from './smartRules.js';
 import {
-  extractFromFile, validateCategories, checkDuplicates, resolveCardName,
+  extractFromFile, validateCategories, checkDuplicatesByMonth, purchaseDate, resolveCardName,
   loadFxCache, saveFxCache, isPlausibleRate, warmClaudeProxy,
 } from './receiptHelpers.js';
+import { monthForDate } from './monthList.js';
+import { invalidateLedger } from './ledgerCache.js';
 import { startScanTiming } from './scanTiming.js';
 import { resolveMCC } from './vendorMCC.js';
 import { matchesSplitVendor } from './itemCategorizer.js';
@@ -26,7 +28,7 @@ const EXTRACT_CONCURRENCY = 4;
 const CSR = 'Chase Sapphire Reserve';
 const TRAVEL_MCCS = new Set(['4511', '7011', 'CHASE_PORTAL']);
 
-export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, activeCategories = [], scanTriggerRef, smartRules = [], cards = [], cardRules = [], onSaveRecurring, onSaveTransactionNotes, splitReceiptVendors = [], userId = '' }) {
+export function useReceiptScanner({ accessToken, sheetId, monthName, months = [], onSuccess, activeCategories = [], scanTriggerRef, smartRules = [], cards = [], cardRules = [], onSaveRecurring, onSaveTransactionNotes, splitReceiptVendors = [], userId = '' }) {
   const [phase, setPhase]         = useState('idle');
   const [scanError, setScanError] = useState('');
   const [processingProgress, setProcessingProgress] = useState(null);
@@ -39,6 +41,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
   const [amount, setAmount]     = useState('');
   const [category, setCategory] = useState('');
   const [isRandom, setIsRandom] = useState(false);
+  const [txDate, setTxDate]     = useState(todayIso); // purchase date, for single and split receipts
   const [paymentMethod, setPaymentMethod] = useState('');
   const [bookingMethod, setBookingMethod] = useState('');
   const [tip, setTip]           = useState('');
@@ -84,6 +87,12 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
   const resolveCard = (visionCard, vendorName, categoryName) =>
     resolveCardName(visionCard, cards) || applyCardRules(vendorName, categoryName, cardRules) || '';
 
+  // A purchase is saved to the month it was made in, when that month has a sheet.
+  const openMonth = { sheetId, name: monthName };
+  const saveMonth = monthForDate(months, txDate, openMonth);
+  // onSuccess only refreshes the open month
+  const wroteTo = (target) => { if (target.sheetId !== sheetId) invalidateLedger(target.sheetId); };
+
   const fileInputRef = useRef(null);
 
   // Boot the Vision proxy (kills Firebase cold start) and pre-warm the
@@ -122,11 +131,13 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
           ...t, isNonMonthly: false, isRecurring: false,
           card: stmtCard || applyCardRules(t.vendor, t.category, cardRules) || '',
         }));
-        const checked = await checkDuplicates(validateCategories(withFlags), accessToken, sheetId, activeCategories, monthName);
+        const checked = await checkDuplicatesByMonth(validateCategories(withFlags), accessToken, months, openMonth, activeCategories);
         setStmtTransactions(checked);
         setPhase('statement-reviewing');
         return;
       }
+
+      setTxDate(purchaseDate(result.date));
 
       // Split-receipt vendor (Costco, Amazon…) with itemized lines → split by category
       if (matchesSplitVendor(result.vendor, splitReceiptVendors) &&
@@ -280,7 +291,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
     setProcessingProgress(null);
 
     if (allStmtTransactions.length > 0) {
-      const checked = await checkDuplicates(validateCategories(allStmtTransactions), accessToken, sheetId, activeCategories, monthName);
+      const checked = await checkDuplicatesByMonth(validateCategories(allStmtTransactions), accessToken, months, openMonth, activeCategories);
       setStmtTransactions(checked);
       if (receiptFiles.length > 0) {
         setQueue(receiptFiles);
@@ -299,18 +310,18 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
     setDupWarning(false);
     setPhase('saving');
     try {
-      // txDate is null (receipts have no parsed date → logged as today). The
-      // "one-time/random" flag is applied via markNonMonthly, not the date slot.
+      // The "one-time/random" flag is applied via markNonMonthly, not the date slot.
       const DINING_CATS = new Set(['Eating Out', 'Thakkali']);
       const tipAmt = DINING_CATS.has(category) ? (Math.max(0, parseFloat(tip) || 0)) : 0;
       const effectiveAmt = tipAmt > 0 ? Math.round((amt + tipAmt) * 100) / 100 : amt;
       const effectiveBM = (paymentMethod === CSR && TRAVEL_MCCS.has(resolveMCC(vendor.trim(), category))) ? bookingMethod : '';
-      await addOrUpdateExpense(category, vendor.trim(), effectiveAmt, accessToken, sheetId, monthName, 'scan', null, paymentMethod, effectiveBM);
+      await addOrUpdateExpense(category, vendor.trim(), effectiveAmt, accessToken, saveMonth.sheetId, saveMonth.name, 'scan', txDate, paymentMethod, effectiveBM);
+      wroteTo(saveMonth);
       if (isRandom) {
-        try { await markNonMonthly(sheetId, accessToken, vendor.trim(), amt); } catch { /* non-fatal */ }
+        try { await markNonMonthly(saveMonth.sheetId, accessToken, vendor.trim(), amt); } catch { /* non-fatal */ }
       }
 
-      const newSaved = [...savedReceipts, { vendor: vendor.trim(), amount: amt, category }];
+      const newSaved = [...savedReceipts, { vendor: vendor.trim(), amount: amt, category, month: saveMonth.name }];
       setSavedReceipts(newSaved);
       onSuccess?.();
 
@@ -338,7 +349,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
     if (isNaN(amt) || amt <= 0) { setFormErr('Please enter a valid amount.'); return; }
 
     setPhase('saving');
-    const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, sheetId);
+    const isDuplicate = await checkExistingExpense(category, vendor.trim(), amt, accessToken, saveMonth.sheetId);
     setPhase('confirming');
     if (isDuplicate) { setDupWarning(true); return; }
 
@@ -367,11 +378,12 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
       try {
         await addOrUpdateExpense(
           t.category || 'Misc', t.vendor, t.amount,
-          accessToken, sheetId, monthName, 'import',
-          normalizeStatementDate(t.date) || todayIso(), t.card || ''
+          accessToken, t.target.sheetId, t.target.name, 'import',
+          t.txDate, t.card || ''
         );
+        wroteTo(t.target);
         if (t.isNonMonthly) {
-          try { await markNonMonthly(sheetId, accessToken, t.vendor, t.amount); } catch { /* non-fatal */ }
+          try { await markNonMonthly(t.target.sheetId, accessToken, t.vendor, t.amount); } catch { /* non-fatal */ }
         }
         if (t.isRecurring) {
           onSaveRecurring?.({ category: t.category || 'Misc', vendor: t.vendor, amount: t.amount });
@@ -436,7 +448,8 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
       const notes  = {};
       for (const [category, amount] of Object.entries(groups)) {
         if (amount <= 0) continue;
-        await addOrUpdateExpense(category, vendor, amount, accessToken, sheetId, monthName, 'scan', null, splitPaymentMethod, '');
+        await addOrUpdateExpense(category, vendor, amount, accessToken, saveMonth.sheetId, saveMonth.name, 'scan', txDate, splitPaymentMethod, '');
+        wroteTo(saveMonth);
         logged.push({ category, amount });
         // Key off the amount actually written — the remainder has already been
         // folded in, and a key built from the pre-fold subtotal would never be
@@ -448,7 +461,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
         // log, so moving it to another category later can re-teach every item
         // it was made of. Cheap to store; the note text itself is capped and
         // truncated, so it cannot be parsed back into a reliable item list.
-        if (note) notes[txNoteKey(sheetId, category, vendor, amount)] = { ...note, splitId, receiptTotal: Number(splitTotal), splitCount };
+        if (note) notes[txNoteKey(saveMonth.sheetId, category, vendor, amount)] = { ...note, splitId, receiptTotal: Number(splitTotal), splitCount };
       }
       // One settings write for the whole split: updateSettings is async and
       // batched, so calling it per category would queue N saves of the same blob.
@@ -466,7 +479,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
       ).then(ok => { if (ok) memoryRef.current = null; });
 
       setSplitSavedSummary({ vendor: splitVendor, groups: logged });
-      setSavedReceipts(prev => [...prev, ...logged.map(g => ({ vendor: splitVendor.trim(), amount: g.amount, category: g.category }))]);
+      setSavedReceipts(prev => [...prev, ...logged.map(g => ({ vendor: splitVendor.trim(), amount: g.amount, category: g.category, month: saveMonth.name }))]);
       onSuccess?.();
 
       const nextIndex = queueIndex + 1;
@@ -538,7 +551,7 @@ export function useReceiptScanner({ accessToken, sheetId, monthName, onSuccess, 
     phase, scanError, processingProgress, unmatchedLogged,
     queue, queueIndex, wasUnreadable,
     vendor, setVendor, amount, setAmount, category, setCategory,
-    isRandom, setIsRandom, paymentMethod, setPaymentMethod, bookingMethod, setBookingMethod, tip, setTip, formErr, dupWarning, setDupWarning,
+    isRandom, setIsRandom, txDate, setTxDate, openMonth, saveMonth, paymentMethod, setPaymentMethod, bookingMethod, setBookingMethod, tip, setTip, formErr, dupWarning, setDupWarning,
     savedReceipts, foreignCurrency, showCurrencyPrompt,
     stmtTransactions, setStmtTransactions, stmtSavedCount,
     // Split state

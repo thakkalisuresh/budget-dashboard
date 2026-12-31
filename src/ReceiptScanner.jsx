@@ -1,6 +1,6 @@
 import React from 'react';
 import { Camera, X, Plus, AlertCircle, CheckCircle, ChevronRight, Upload, FileText } from 'lucide-react';
-import { CATEGORIES } from './sheetsApi.js';
+import { CATEGORIES, todayIso } from './sheetsApi.js';
 import { useReceiptScanner } from './useReceiptScanner.js';
 import { useBusyWhile } from './busyRegistry.js';
 
@@ -89,6 +89,19 @@ function ScanErrorModal({ scanError, onDismiss }) {
   );
 }
 
+function PurchaseDateField({ s, disabled }) {
+  return (
+    <div className="space-y-1.5">
+      <label className="text-[11px] font-black uppercase tracking-widest" style={{ color: 'var(--color-text-muted)' }}>Date</label>
+      <input type="date" value={s.txDate} max={todayIso()} disabled={disabled}
+        onChange={e => s.setTxDate(e.target.value || todayIso())} className={inputCls} style={inputStyle} />
+      {s.saveMonth.sheetId !== s.openMonth.sheetId && (
+        <p className="text-xs" style={{ color: 'var(--color-text-muted)' }}>Will be saved to {s.saveMonth.name}</p>
+      )}
+    </div>
+  );
+}
+
 function ReceiptConfirmModal({ s }) {
   if (s.phase !== 'confirming' && s.phase !== 'saving') return null;
   return (
@@ -156,6 +169,7 @@ function ReceiptConfirmModal({ s }) {
                 className={!s.vendor.trim() && s.formErr ? inputErrCls : inputCls}
                 style={!s.vendor.trim() && s.formErr ? inputErrStyle : inputStyle} />
             </div>
+            <PurchaseDateField s={s} disabled={s.phase === 'saving'} />
             <div className="space-y-1.5">
               <label className="text-[11px] font-black uppercase tracking-widest" style={{ color: 'var(--color-text-muted)' }}>Category</label>
               <select value={s.category} onChange={e => { s.setCategory(e.target.value); if (!['Eating Out','Thakkali'].includes(e.target.value)) s.setTip(''); }}
@@ -274,7 +288,7 @@ function ReceiptConfirmModal({ s }) {
   );
 }
 
-function StatementTransactionRow({ t, i, onToggle, onEdit, onToggleNonMonthly, onToggleRecurring }) {
+function StatementTransactionRow({ t, i, openSheetId, onToggle, onEdit, onToggleNonMonthly, onToggleRecurring }) {
   return (
     <div
       className="flex flex-col p-3 rounded-2xl transition-colors"
@@ -298,6 +312,7 @@ function StatementTransactionRow({ t, i, onToggle, onEdit, onToggleNonMonthly, o
           <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
             <span className="text-xs font-medium" style={{ color: 'var(--color-text-muted)' }}>{t.category || 'No category'}</span>
             {t.date && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>· {t.date}</span>}
+            {t.target.sheetId !== openSheetId && <span className="text-xs" style={{ color: 'var(--color-text-muted)' }}>→ {t.target.name}</span>}
             {t.card && (
               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap"
                 style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent-text)', border: '1px solid var(--color-accent-border)' }}>💳 {t.card}</span>
@@ -377,7 +392,7 @@ function StatementReviewModal({ s }) {
 
           <div className="overflow-y-auto flex-1 px-6 pb-4 space-y-2">
             {s.stmtTransactions.map((t, i) => (
-              <StatementTransactionRow key={i} t={t} i={i} onToggle={toggleSelection} onEdit={s.openRowEdit} onToggleNonMonthly={toggleNonMonthly} onToggleRecurring={toggleRecurring} />
+              <StatementTransactionRow key={i} t={t} i={i} openSheetId={s.openMonth.sheetId} onToggle={toggleSelection} onEdit={s.openRowEdit} onToggleNonMonthly={toggleNonMonthly} onToggleRecurring={toggleRecurring} />
             ))}
           </div>
 
@@ -527,6 +542,7 @@ function SplitReceiptModal({ s }) {
           </div>
 
           <div className="overflow-y-auto flex-1 px-6 py-4 space-y-4">
+            <PurchaseDateField s={s} disabled={saving} />
             {Object.keys(preview).length > 0 && (
               <div>
                 <p className="text-[10px] font-black uppercase tracking-widest mb-2" style={{ color: 'var(--color-text-muted)' }}>Category totals</p>
@@ -614,8 +630,11 @@ function SplitReceiptModal({ s }) {
   );
 }
 
-function SummaryModal({ s, monthName }) {
+function SummaryModal({ s }) {
   if (s.phase !== 'summary') return null;
+  const savedMonths = [...new Set(s.stmtSavedCount > 0
+    ? s.stmtTransactions.filter(t => t.selected).map(t => t.target.name)
+    : s.savedReceipts.map(r => r.month))].join(', ');
   return (
     <>
       <Backdrop onClick={s.handleClose} />
@@ -634,7 +653,7 @@ function SummaryModal({ s, monthName }) {
                   : s.savedReceipts.length === 1 ? '1 Receipt Added' : `${s.savedReceipts.length} Receipts Added`}
               </p>
             </div>
-            <p className="text-xs ml-12" style={{ color: 'var(--color-text-muted)' }}>All expenses saved to {monthName}</p>
+            <p className="text-xs ml-12" style={{ color: 'var(--color-text-muted)' }}>All expenses saved to {savedMonths}</p>
           </div>
 
           <div className="overflow-y-auto flex-1 px-8 py-6 space-y-3">
@@ -762,7 +781,7 @@ export function ReceiptScanButton(props) {
       <StatementReviewModal s={s} />
       <SplitReceiptModal s={s} />
       <RowEditModal s={s} />
-      <SummaryModal s={s} monthName={props.monthName} />
+      <SummaryModal s={s} />
     </>
   );
 }

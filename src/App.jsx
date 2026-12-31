@@ -710,6 +710,7 @@ function Dashboard({ auth }) {
                 accessToken={user.accessToken}
                 sheetId={selectedSheetId}
                 monthName={selectedMonth?.name}
+                months={months}
                 onRefresh={() => { invalidateLedger(selectedSheetId); setRefreshKey(k => k + 1); refresh(); }}
                 scanTriggerRef={scanTriggerRef}
                 onSaveRecurring={item => updateSettings(prev => ({

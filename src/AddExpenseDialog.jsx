@@ -120,7 +120,7 @@ export function AddExpenseDialog({ accessToken, sheetId, monthName, onClose, onS
           system: [
             'You are an expense parser. Extract info from natural language expense descriptions.',
             `Return ONLY valid JSON: {"vendor":string,"amount":number|null,"date":"YYYY-MM-DD"|null,"category":string|null}`,
-            `Today is ${todayIso}. Resolve relative dates like "yesterday" or "last monday" to ISO dates.`,
+            `Today is ${todayIso()}. Resolve relative dates like "yesterday" or "last monday" to ISO dates.`,
             `Available categories: ${categoryList.join(', ')}.`,
             'Use null for any field you cannot determine. No commentary, just JSON.',
           ].join(' '),

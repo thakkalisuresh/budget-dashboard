@@ -1,4 +1,5 @@
-import { CATEGORIES, fetchDetailRows, fuzzyNamesMatch, getAllCategoryNames } from './sheetsApi.js';
+import { CATEGORIES, fetchDetailRows, fuzzyNamesMatch, getAllCategoryNames, normalizeStatementDate, todayIso } from './sheetsApi.js';
+import { monthForDate } from './monthList.js';
 import { startScanTiming } from './scanTiming.js';
 import { codedError } from './errorCodes.js';
 
@@ -241,7 +242,7 @@ export async function extractFromFile(file, accessToken, cards = []) {
 2. A BANK STATEMENT or transaction list — multiple rows of transactions from different merchants
 
 If it is a RECEIPT, return exactly this JSON:
-{"type":"receipt","vendor":"Store Name","amount":45.23,"category":"Grocery","currency":"USD","paymentMethod":"Chase Sapphire Reserve","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567"}],"discounts":[{"applies_to_code":"1234567","amount":4.00}]}
+{"type":"receipt","vendor":"Store Name","amount":45.23,"date":"04/27/2026","category":"Grocery","currency":"USD","paymentMethod":"Chase Sapphire Reserve","items":[{"name":"Item name","amount":5.99,"item_category":"Grocery","code":"1234567"}],"discounts":[{"applies_to_code":"1234567","amount":4.00}]}
 
 If it is a BANK STATEMENT or transaction list, return exactly this JSON:
 {"type":"statement","paymentMethod":"Chase Sapphire Reserve","transactions":[
@@ -261,9 +262,9 @@ Rules:
 - Clean up truncated bank merchant names (e.g. "SEATTLEYELLOWCA HOLD" → "Seattle Yellow Cab", "WF SUPERMARKET" → "Whole Foods")
 - amount must be a positive number with no $ sign, or null if unclear
 - category must be exactly one value from the list, or null if none fit
-- date: use the date shown in the statement as-is, or null if not visible
+- date: the purchase date shown on the receipt, or on that statement row, as MM/DD/YYYY. If no year is printed, return just MM/DD; never guess the year. Use null if no date is visible
 - paymentMethod: if this is an Apple Wallet / mobile wallet screenshot, the card name appears prominently near the top — extract it. For statements, use the card/account shown in the header. Match to the known cards list when one is provided. Use null if no card is visible.
-- If the image is unreadable, return {"type":"receipt","vendor":null,"amount":null,"category":null,"currency":"USD","paymentMethod":null,"items":[]}
+- If the image is unreadable, return {"type":"receipt","vendor":null,"amount":null,"date":null,"category":null,"currency":"USD","paymentMethod":null,"items":[]}
 - Respond with ONLY valid JSON — no extra text`;
 
   const headers = { 'content-type': 'application/json' };
@@ -369,4 +370,30 @@ export async function checkDuplicates(transactions, accessToken, sheetId, allCat
       isDuplicate,
     };
   });
+}
+
+/** The date read off a receipt or statement row; today if missing, unreadable or in the future. */
+export function purchaseDate(raw) {
+  const today = todayIso();
+  const iso = normalizeStatementDate(raw);
+  return iso && iso <= today ? iso : today;
+}
+
+/**
+ * checkDuplicates for rows that may span months. Adds `txDate` and `target`, the
+ * month sheet each row will be saved to, and checks each row against that sheet.
+ */
+export async function checkDuplicatesByMonth(transactions, accessToken, months, openMonth, allCategories = []) {
+  const dated = transactions.map(t => {
+    const txDate = purchaseDate(t.date);
+    return { ...t, txDate, target: monthForDate(months, txDate, openMonth) };
+  });
+  const targets = new Map(dated.map(t => [t.target.sheetId, t.target]));
+  const checked = new Map();
+  for (const { sheetId, name } of targets.values()) {
+    const rows = dated.filter(t => t.target.sheetId === sheetId);
+    const results = await checkDuplicates(rows, accessToken, sheetId, allCategories, name);
+    rows.forEach((row, i) => checked.set(row, results[i]));
+  }
+  return dated.map(t => checked.get(t));
 }

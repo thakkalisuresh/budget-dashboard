@@ -1,5 +1,5 @@
 import { apiFetch } from './sheetApi.js';
-import { safeText, getAllCategoryNames, fuzzyNamesMatch } from './sheetHelpers.js';
+import { safeText, getAllCategoryNames, fuzzyNamesMatch, todayIso } from './sheetHelpers.js';
 import { fetchDetailRows } from './sheetDetail.js';
 
 const NON_MONTHLY_SHEET = 'Non-Monthly Expenses';
@@ -47,7 +47,7 @@ export async function markNonMonthly(sheetId, accessToken, vendor, amount) {
     const existing = await fetchNonMonthlyItems(sheetId, accessToken);
     const match = existing.find(r => r.vendor.toLowerCase() === vendor.toLowerCase());
 
-    const date = new Date().toISOString().split('T')[0];
+    const date = todayIso();
     if (match) {
       const range = encodeURIComponent(`'${NON_MONTHLY_SHEET}'!A${match.rowIndex}:C${match.rowIndex}`);
       await apiFetch(sheetId, `/values/${range}?valueInputOption=USER_ENTERED`, {
