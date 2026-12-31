@@ -530,6 +530,7 @@ function Dashboard({ auth }) {
           <Suspense fallback={null}>
             <CardsTab
               sheetId={selectedSheetId}
+              monthName={selectedMonth?.name}
               accessToken={user.accessToken}
               currencySymbol={currencySymbol}
               cards={settings.cards || []}
@@ -543,6 +544,7 @@ function Dashboard({ auth }) {
           <Suspense fallback={null}>
             <SplitTab
               sheetId={selectedSheetId}
+              monthName={selectedMonth?.name}
               accessToken={user.accessToken}
               currencySymbol={currencySymbol}
               settings={settings}
